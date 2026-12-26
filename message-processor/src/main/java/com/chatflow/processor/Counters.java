@@ -109,7 +109,10 @@ public final class Counters implements Runnable, AutoCloseable {
         for (TopicPartition partition : consumer.assignment()) {
             long position = Long.parseLong(positions.getOrDefault(String.valueOf(partition.partition()), "0"));
             Long believed = counted.put(partition, position);
-            if (believed == null || believed != position) consumer.seek(partition, position);
+            if (believed == null || believed != position) {
+                consumer.seek(partition, position);
+                unreported.put(partition, new OffsetAndMetadata(position)); // Kafka may have missed the last report
+            }
         }
     }
 

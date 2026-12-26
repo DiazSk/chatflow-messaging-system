@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -38,6 +39,18 @@ class ProgressReportTest {
         Stack.REDIS.flushAll();
         try {
             reportsAgain(kafka -> new Counters(kafka, Stack.REDIS));
+        } finally {
+            Stack.REDIS.flushAll();
+        }
+    }
+
+    @Test
+    void countersReportWhatWasCountedBeforeARestart() throws Exception {
+        Stack.REDIS.flushAll();
+        Stack.REDIS.hset(Counters.OFFSETS, "0", "1"); // counted, then stopped before Kafka was told
+        try {
+            reportsAgain(kafka -> new Counters(kafka, Stack.REDIS));
+            assertNull(Stack.REDIS.zscore(Counters.ROOMS, "1"), "counted twice");
         } finally {
             Stack.REDIS.flushAll();
         }
