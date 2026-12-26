@@ -68,3 +68,15 @@ jobs:
       - run: ./load-testing/chaos.sh 1 500 10 kill-kafka kill-cassandra
       - if: failure()
         run: docker compose -f compose.yml -f compose.cluster.yml logs --tail 60
+
+  # Applies the AWS Terraform to an emulator, sends messages through the load balancer while two servers
+  # are killed, and destroys it all.
+  infra:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker run --rm -v "$PWD/infra:/infra" hashicorp/terraform:1.17 -chdir=/infra fmt -check
+      - run: docker compose build
+      - run: docker build -t chatflow-ledger -f load-testing/Dockerfile .
+      - run: ./infra/floci.sh

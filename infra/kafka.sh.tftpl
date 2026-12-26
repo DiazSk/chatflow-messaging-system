@@ -1,0 +1,27 @@
+dnf install -y -q tar gzip shadow-utils util-linux java-21-amazon-corretto-headless
+fetch kafka/4.3.2/kafka_2.13-4.3.2.tgz \
+    c2063485f90312bba795052df3e49b8eea337adf97f1111b946c60771c7a2f088055d2ccc7221d72fe30bd6a3f7a58348f14e14240eaddfe60446ea1c033618b
+
+# The same settings as compose.cluster.yml, which explains them.
+cat > /opt/app/server.properties <<'CONF'
+node.id=${id}
+process.roles=broker,controller
+listeners=PLAINTEXT://${ips[id - 1]}:9092,CONTROLLER://${ips[id - 1]}:9093
+advertised.listeners=PLAINTEXT://${ips[id - 1]}:9092
+controller.listener.names=CONTROLLER
+listener.security.protocol.map=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+controller.quorum.voters=${join(",", [for i, ip in ips : "${i + 1}@${ip}:9093"])}
+offsets.topic.replication.factor=3
+min.insync.replicas=2
+group.initial.rebalance.delay.ms=0
+auto.create.topics.enable=false
+broker.session.timeout.ms=3000
+broker.heartbeat.interval.ms=500
+socket.connection.setup.timeout.ms=1000
+socket.connection.setup.timeout.max.ms=2000
+log.dirs=/opt/app/data
+CONF
+echo 'KAFKA_HEAP_OPTS="-Xms${heap} -Xmx${heap}"' > /etc/app.env
+
+/opt/app/bin/kafka-storage.sh format --cluster-id chatflow --config /opt/app/server.properties
+start_service /opt/app/bin/kafka-server-start.sh /opt/app/server.properties
