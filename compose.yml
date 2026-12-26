@@ -102,6 +102,9 @@ services:
   cassandra:
     image: cassandra:5.0
     mem_limit: 1g
+    # Cassandra locks all the memory it reserves, used or not, when it is allowed to. On a 24-CPU
+    # machine that passed the limit above and it was killed while starting.
+    ulimits: { memlock: 65536 }
     environment:
       MAX_HEAP_SIZE: 512M
       HEAP_NEWSIZE: 128M

@@ -11,6 +11,8 @@ import com.datastax.oss.driver.api.core.cql.BoundStatement;
 import com.datastax.oss.driver.api.core.cql.DefaultBatchType;
 import com.datastax.oss.driver.api.core.cql.PreparedStatement;
 import com.datastax.oss.driver.api.core.cql.Row;
+import com.datastax.oss.driver.api.core.cql.SimpleStatement;
+import com.datastax.oss.driver.api.core.metadata.Node;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -22,6 +24,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +36,8 @@ public final class MessageStore implements AutoCloseable {
 
     /** How far back a user's messages are looked for. Each month is one query. */
     private static final int USER_MONTHS = 24;
+
+    private static final List<String> TABLES = List.of("messages_by_room", "messages_by_user", "room_days");
 
     private static final String COLUMNS = "message_id, client_message_id, room_id, user_id, username, message, message_type, sent_at, created_at";
 
@@ -50,8 +55,8 @@ public final class MessageStore implements AutoCloseable {
     private final PreparedStatement readUser;
     private final PreparedStatement readUserBefore;
 
-    /** Waits for Cassandra if it is not up yet, then creates any missing tables. */
-    public MessageStore(InetSocketAddress contactPoint, String datacenter, int replicas) {
+    /** Waits until one of these Cassandra nodes is up, then creates any missing tables. */
+    public MessageStore(List<InetSocketAddress> contactPoints, String datacenter, int replicas) {
         DriverConfigLoader config = DriverConfigLoader.programmaticBuilder()
                 .withBoolean(DefaultDriverOption.RECONNECT_ON_INIT, true)
                 .withDuration(DefaultDriverOption.RECONNECTION_BASE_DELAY, Duration.ofSeconds(1))
@@ -60,11 +65,9 @@ public final class MessageStore implements AutoCloseable {
                 .withDuration(DefaultDriverOption.REQUEST_TIMEOUT, Duration.ofSeconds(10))
                 .withBoolean(DefaultDriverOption.REQUEST_DEFAULT_IDEMPOTENCE, true) // lets the driver retry
                 .build();
-        session = CqlSession.builder().addContactPoint(contactPoint).withLocalDatacenter(datacenter)
+        session = CqlSession.builder().addContactPoints(contactPoints).withLocalDatacenter(datacenter)
                 .withConfigLoader(config).build();
-        for (String statement : schema(replicas).split(";\\R")) {
-            if (!statement.isBlank()) session.execute(statement);
-        }
+        createTables(replicas);
         byRoom = session.prepare("INSERT INTO chat.messages_by_room (room_id, day, created_at, message_id, "
                 + "client_message_id, user_id, username, message, message_type, sent_at) VALUES (?,?,?,?,?,?,?,?,?,?)");
         byUser = session.prepare("INSERT INTO chat.messages_by_user (user_id, month, created_at, message_id, "
@@ -79,6 +82,19 @@ public final class MessageStore implements AutoCloseable {
         String user = "SELECT " + COLUMNS + " FROM chat.messages_by_user WHERE user_id=? AND month=?";
         readUser = session.prepare(user + " LIMIT ?");
         readUserBefore = session.prepare(user + " AND (created_at, message_id) < (?,?) LIMIT ?");
+    }
+
+    private void createTables(int replicas) {
+        // Not on every start: creating them needs one particular node, which may be the one that is down.
+        boolean exist = session.getMetadata().getKeyspace("chat")
+                .map(chat -> TABLES.stream().allMatch(table -> chat.getTable(table).isPresent())).orElse(false);
+        if (exist) return;
+        // Services that start together must all ask the same node. Two nodes could each create the table,
+        // under different internal IDs, and then disagree about it.
+        Node node = session.getMetadata().getNodes().values().stream().min(Comparator.comparing(Node::getHostId)).orElseThrow();
+        for (String statement : schema(replicas).split(";\\R")) {
+            if (!statement.isBlank()) session.execute(SimpleStatement.newInstance(statement).setNode(node));
+        }
     }
 
     /**

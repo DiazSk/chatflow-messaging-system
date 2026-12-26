@@ -4,6 +4,8 @@ import com.chatflow.common.Topics;
 import redis.clients.jedis.RedisClient;
 
 import java.net.InetSocketAddress;
+import java.util.List;
+import java.util.stream.Stream;
 
 /**
  * Runs one of the services behind the gateway. Run more copies of a consumer to share its load.
@@ -13,9 +15,9 @@ import java.net.InetSocketAddress;
  *                         fanout     sends messages to all gateways through Redis
  *                         analytics  counts messages per room and user in Redis
  *                         api        answers history and count queries over HTTP
- *   KAFKA_BOOTSTRAP     Kafka address (default localhost:9092)
+ *   KAFKA_BOOTSTRAP     one or more Kafka addresses, separated by commas (default localhost:9092)
  *   KAFKA_REPLICAS      copies of each topic, used when creating them (default 1)
- *   CASSANDRA_HOST      any Cassandra node (default localhost)
+ *   CASSANDRA_HOST      one or more Cassandra nodes, separated by commas (default localhost)
  *   CASSANDRA_DC        its datacenter (default datacenter1)
  *   CASSANDRA_REPLICAS  copies of each row, used when creating the keyspace (default 1)
  *   REDIS_HOST          Redis address (default localhost)
@@ -75,7 +77,9 @@ public class Main {
     }
 
     private static MessageStore store() {
-        return new MessageStore(new InetSocketAddress(env("CASSANDRA_HOST", "localhost"), 9042),
+        List<InetSocketAddress> nodes = Stream.of(env("CASSANDRA_HOST", "localhost").split(","))
+                .map(host -> new InetSocketAddress(host.trim(), 9042)).toList();
+        return new MessageStore(nodes,
                 env("CASSANDRA_DC", "datacenter1"), Integer.parseInt(env("CASSANDRA_REPLICAS", "1")));
     }
 

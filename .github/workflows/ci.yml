@@ -44,3 +44,13 @@ jobs:
         run: ./load-testing/ledger-run.sh v2 kill-redis 500 10
       - if: failure()
         run: docker compose logs --tail 100
+
+  # Three Kafka brokers and three Cassandra nodes: losing one of either must lose nothing.
+  cluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: ./load-testing/chaos.sh 1 500 10 kill-kafka kill-cassandra
+      - if: failure()
+        run: docker compose -f compose.yml -f compose.cluster.yml logs --tail 60

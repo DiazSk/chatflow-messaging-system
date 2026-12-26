@@ -47,6 +47,7 @@ public class Ledger {
     private final AtomicInteger rejected = new AtomicInteger();
     private final AtomicLongArray arrivalNanos; // on the listening side; 0 = never arrived
     private final AtomicInteger caughtUp = new AtomicInteger();
+    private long startedAtMs;
 
     private Ledger(String baseUri, int total) {
         this.baseUri = baseUri;
@@ -78,6 +79,7 @@ public class Ledger {
         }
 
         int notSent = 0;
+        startedAtMs = System.currentTimeMillis();
         long start = System.nanoTime();
         for (int i = 0; i < total; i++) {
             long due = start + (long) (i * 1e9 / rate);
@@ -179,6 +181,7 @@ public class Ledger {
         }
         Arrays.sort(latencies, 0, n);
         JsonObject json = new JsonObject();
+        json.addProperty("startedAtMs", startedAtMs);
         json.addProperty("targetRate", rate);
         json.addProperty("offered", latencies.length);
         json.addProperty("sendSeconds", Math.round(sendSeconds * 10) / 10.0);
@@ -187,6 +190,7 @@ public class Ledger {
         json.addProperty("notSent", notSent);
         json.addProperty("noReply", latencies.length - n - rejected.get() - notSent);
         percentiles(json, "ack", latencies, n);
+        json.addProperty("ackMaxMs", n == 0 ? null : latencies[n - 1] / 10_000 / 100.0);
         if (listen) {
             json.addProperty("caughtUp", caughtUp.get());
             json.addProperty("notDelivered", notDelivered());

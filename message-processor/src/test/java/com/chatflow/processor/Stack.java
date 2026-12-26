@@ -58,7 +58,7 @@ final class Stack {
         } catch (InterruptedException e) {
             throw new IllegalStateException(e);
         }
-        STORE = new MessageStore(CASSANDRA.getContactPoint(), CASSANDRA.getLocalDatacenter(), 1);
+        STORE = new MessageStore(List.of(CASSANDRA.getContactPoint()), CASSANDRA.getLocalDatacenter(), 1);
         CQL = CqlSession.builder().addContactPoint(CASSANDRA.getContactPoint())
                 .withLocalDatacenter(CASSANDRA.getLocalDatacenter()).build();
         REDIS = RedisClient.create(REDIS_SERVER.getHost(), REDIS_SERVER.getMappedPort(6379));
