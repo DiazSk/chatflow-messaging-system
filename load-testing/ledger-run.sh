@@ -2,7 +2,8 @@
 # Does an acknowledged message survive a failure? Sends numbered messages at a fixed rate, breaks
 # something halfway through, waits for the pipeline to settle, then compares the acknowledged IDs
 # with what is in the database. Appends one JSON line to results/<version>-ledger.jsonl.
-# For v2, exits with an error if anything acknowledged was lost or stored twice.
+# For v2, exits with an error if anything acknowledged was lost or stored twice, or if a client was
+# left without an answer while its gateway was up.
 #
 #   ./ledger-run.sh <v1|v2> <fault> [msgs-per-sec] [seconds]
 #
@@ -148,5 +149,8 @@ PY
 if [ "$version" = v2 ]; then
     python3 -I -c 'import json, sys
 r = json.load(open(sys.argv[1]))
-sys.exit(0 if r["acked"] > 0 and r["lost"] == 0 and r["duplicatesStored"] == 0 else "FAILED: an acknowledged message was lost or stored twice")' "$out/result.json"
+if r["acked"] == 0 or r["lost"] or r["duplicatesStored"]:
+    sys.exit("FAILED: an acknowledged message was lost or stored twice")
+if r["noReply"] and "gateway" not in r["fault"]:
+    sys.exit("FAILED: %d messages got no answer" % r["noReply"])' "$out/result.json"
 fi

@@ -93,12 +93,34 @@ class GatewayTest {
             try {
                 client.send(message("lost?", null));
                 assertNull(client.replies.poll(3, TimeUnit.SECONDS), "replied before Kafka saved anything");
-                JsonObject reply = client.next(); // delivery.timeout.ms
+                JsonObject reply = client.next();
                 assertEquals("error", reply.get("status").getAsString());
             } finally {
                 KAFKA.getDockerClient().unpauseContainerCmd(kafka).exec();
             }
             assertEquals("success", client.ask(message("back", null)).get("status").getAsString());
+        }
+    }
+
+    @Test
+    void everyMessageSentDuringAnOutageIsAnswered() throws Exception {
+        try (Client client = new Client("room3")) {
+            String kafka = KAFKA.getContainerId();
+            KAFKA.getDockerClient().pauseContainerCmd(kafka).exec();
+            try {
+                // Spread out, because Kafka's own timeout did not fire for messages sent this way.
+                for (int i = 0; i < 6; i++) {
+                    client.send(message("during " + i, null));
+                    Thread.sleep(1_000);
+                }
+                for (int i = 0; i < 6; i++) {
+                    JsonObject reply = client.replies.poll(13, TimeUnit.SECONDS);
+                    assertNotNull(reply, "only " + i + " of 6 messages were answered");
+                    assertEquals("error", reply.get("status").getAsString());
+                }
+            } finally {
+                KAFKA.getDockerClient().unpauseContainerCmd(kafka).exec();
+            }
         }
     }
 

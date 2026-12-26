@@ -11,9 +11,13 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 /** Writes events to Kafka and reports, per event, whether Kafka has saved it. */
 public final class EventPublisher implements AutoCloseable {
+
+    /** The producer does not always apply its own timeout while Kafka is down, so this one is what clients rely on. */
+    private static final long ANSWER_WITHIN_SECONDS = 12;
 
     private final KafkaProducer<String, String> producer;
 
@@ -25,7 +29,7 @@ public final class EventPublisher implements AutoCloseable {
         config.put("linger.ms", 5);
         config.put("compression.type", "lz4");
         config.put("request.timeout.ms", 5_000);
-        config.put("delivery.timeout.ms", 10_000); // then the client is told, instead of waiting forever
+        config.put("delivery.timeout.ms", 10_000);
         // A full buffer must reject quickly: send() runs on a WebSocket thread shared by many clients.
         config.put("max.block.ms", 100);
         // By default a topic unused for 5 minutes is forgotten, and looking it up again can take over 100 ms.
@@ -50,8 +54,8 @@ public final class EventPublisher implements AutoCloseable {
     }
 
     /**
-     * Completes when Kafka has saved the event, or exceptionally if that is not certain. After a
-     * failure the event may still have been saved, so a client that retries can create a second copy.
+     * Completes when Kafka has saved the event, or exceptionally if that is not certain in time. After
+     * a failure the event may still be saved, so a client that retries can create a second copy.
      */
     public CompletableFuture<Void> publish(ChatEvent event) {
         CompletableFuture<Void> saved = new CompletableFuture<>();
@@ -64,7 +68,7 @@ public final class EventPublisher implements AutoCloseable {
         } catch (KafkaException e) {
             saved.completeExceptionally(e);
         }
-        return saved;
+        return saved.orTimeout(ANSWER_WITHIN_SECONDS, TimeUnit.SECONDS);
     }
 
     /** Waits up to 10 s for events already handed over. */
