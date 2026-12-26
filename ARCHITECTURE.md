@@ -28,7 +28,7 @@ The three consumers read the same topic independently. One can stop, fall behind
 
 Not covered:
 
-- The local setup runs one copy of Kafka, Cassandra and Redis. A dead disk or a power cut can lose data.
+- `compose.yml` runs one copy of Kafka, Cassandra and Redis. A dead disk or a power cut can lose data. `compose.cluster.yml` runs three of Kafka and Cassandra, but on one machine.
 - A client that retries after an error can create a second copy of its message. Both carry its `clientMessageId`, so readers can spot them.
 - There is no login. Anyone who can reach the gateway can post as any user.
 
@@ -77,6 +77,24 @@ Cassandra has no joins, so there is one table per question ([schema](message-pro
 - **Pages** continue from the last message's time and ID. Using the time alone, as v1 did, skips messages that share a millisecond with the end of a page.
 - **User history** goes back 24 months, one query per month.
 - **Writes are confirmed only once on disk** (`commitlog_sync=group`). With Cassandra's default, killing it lost 58 of 24,000 confirmed messages.
+
+## Three nodes
+
+With [`compose.cluster.yml`](compose.cluster.yml), Kafka and Cassandra each keep three copies of everything and need two to agree. [`chaos.sh`](load-testing/chaos.sh) breaks each part in turn.
+
+- **One node down:** nothing is refused. When a Kafka broker dies, its partitions wait 3 to 7 seconds for a new leader, and so do their messages.
+- **Two Kafka brokers down:** the gateway refuses messages, because one copy is not enough to promise anything. In 5 of 10 tests, some of the first messages after the brokers returned were slow (half took over 3 seconds) and up to 657 of 10,000 were refused. Kafka's producer numbers its batches to avoid storing one twice, and sometimes keeps counting from batches that were never stored. It starts over after 10 seconds. Known, and not worked around.
+- **Two Cassandra nodes down:** messages are still accepted. They wait in Kafka until `history` can store them.
+
+Testing this turned up delays and failures that one copy of everything had hidden:
+
+| What happened | Why | Now |
+|---|---|---|
+| Live messages up to 18 seconds late after Redis was killed | Java remembers for 10 seconds that a name was not found, and `fanout` waited up to 8 more to retry | It forgets after 1 second and retries within 2. About 1.5 seconds late at most |
+| About 1,000 of 10,000 messages refused after one Kafka broker died | The gateway waited 10 seconds for the dead broker before asking the others who had taken over | It gives up after 1 to 2 seconds. None refused |
+| Kafka unusable for over 5 minutes after two brokers restarted together | Docker gave each the other's address. The third stayed connected to the wrong one | Every node has a fixed address |
+| `history` running but storing nothing | It started before every Cassandra node had its tables, and crashed. The driver's threads kept the process alive, so Docker did not restart it | It waits for the tables, and a failed start ends the process |
+| Clients catching up could get 503 after two Kafka brokers had been down | Kafka refused `history`'s last progress report, and it only reported again after the next message. Until then the API believed messages were missing | It reports again by itself |
 
 ## API
 

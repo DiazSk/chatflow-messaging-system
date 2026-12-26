@@ -19,22 +19,50 @@ Messages a client was told were saved, but that never reached the database:
 | Database killed | not tested | 0 of 20,000 (3 runs) |
 | Gateway killed | not tested | 0 of about 17,800 (3 runs) |
 
-"Heavy load" is 20,000 messages/s for v1 and 10,000 for v2. The consumer is v1's processor and v2's history service; the broker is RabbitMQ in v1 and Kafka in v2. v2 stored nothing twice. Measured on a laptop with Docker ([raw results](load-testing/results/)). This tests safety, not speed: a fair speed comparison comes later.
+"Heavy load" is 20,000 messages/s for v1 and 10,000 for v2. The consumer is v1's processor and v2's history service; the broker is RabbitMQ in v1 and Kafka in v2. v2 stored nothing twice. Both ran one copy of everything, on a laptop with Docker ([raw results](load-testing/results/)).
 
-v2 also has to deliver and count what it confirms. In 33 more runs at 1,000 messages/s (one at 5,000), all 354,199 confirmed messages were stored once, counted once and received by a client on the other gateway:
+### With three copies of Kafka and Cassandra
 
-| What was broken | Runs | What clients noticed |
+v2 also has to deliver and count what it confirms. On three Kafka brokers and three Cassandra nodes I broke every part in turn, 109 runs at 1,000 messages/s. All 1,050,990 confirmed messages were stored once, counted once and received by a client on the other gateway.
+
+| What was broken | Runs | What clients noticed, per 10,000 messages |
 |---|---:|---|
-| Nothing | 3 | Median delivery 4 to 7 ms |
-| `history`, `analytics` or `api` killed | 8 | Nothing |
-| Cassandra killed | 3 | Nothing |
-| Redis or the receiving gateway killed | 6 | About 1,000 messages of each run arrived by catching up, about a second late |
-| `fanout` killed | 3 | Messages up to 10 seconds late |
-| Kafka killed | 3 | About 4,150 of 10,000 messages refused, with an error |
-| The sending gateway killed | 3 | About 1,100 of 10,000 not sent while reconnecting; 9 to 17 got no answer |
-| `history`, `fanout`, Redis or the receiving gateway down for 75 seconds | 4 | With `history` down, nothing. Otherwise messages arrived once it was back |
+| `history`, `analytics` or `api` killed | 15 | Nothing |
+| Any one Cassandra node killed, or one down for 75 seconds | 20 | Nothing |
+| Any one Kafka broker killed, or one down for 75 seconds | 21 | None refused; the slowest confirmation took 3 to 7 seconds |
+| Redis killed | 5 | 1,054 to 1,375 arrived by catching up, 1 to 1.5 seconds late |
+| `fanout` killed | 5 | Live messages up to 10 seconds late |
+| The receiving gateway killed | 5 | About 2,100 arrived by catching up, about 2.3 seconds late |
+| The sending gateway killed | 5 | About 1,700 not sent while reconnecting; 17 to 48 got no answer |
+| Two of three Kafka brokers killed and restarted | 7 | None refused; the slowest confirmation took 4 to 7 seconds |
+| Two of three Kafka brokers down for 75 seconds | 7 | About 4,100 refused, with an error. In half the tests that followed, the first messages after the outage were slow too ([why](ARCHITECTURE.md#three-nodes)) |
+| Two of three Cassandra nodes killed, or down for 75 seconds | 14 | Nothing in 10 runs. In 4, half took over 3 seconds to confirm and 128 to 657 were refused: left over from the Kafka outage tested just before |
+
+The other 5 runs broke nothing. I fixed [what these tests turned up](ARCHITECTURE.md#three-nodes) between rounds, and the final version passed all 20 cases.
+
+In a 15-minute run at 2,000 messages/s, all 1,800,000 messages were confirmed, stored once and delivered. Half were confirmed within 5.5 ms and 99% within 65 ms.
 
 [How the test works](#testing-for-message-loss), and [why v1 loses messages](docs/v1-architecture.md#known-problems).
+
+## What it costs
+
+Both versions on the same laptop (i7-13700HX, 24 threads, 7.6 GB for Docker), nothing broken, 15 seconds a run. Medians of 3 or 4 runs; no message was refused or lost.
+
+| Messages sent per second | | v1 | v2 | v2, three copies |
+|---:|---|---:|---:|---:|
+| 5,000 | Stored per second | 5,000 | 4,994 | 4,983 |
+| | Confirmed: half / 99% within | 4.2 / 4.4 ms | 3.8 / 11 ms | 6.4 / 76 ms |
+| 10,000 | Stored per second | 10,000 | 9,879 | 8,376 |
+| | Confirmed: half / 99% within | 2.2 / 4.0 ms | 4.0 / 34 ms | 7.7 / 91 ms |
+| 20,000 | Stored per second | 18,408 | 11,042 | 8,183 |
+| | Confirmed: half / 99% within | 710 / 1,721 ms | 4.5 / 68 ms | 9.7 / 120 ms |
+| | Memory in use | 0.9 GB | 2.2 GB | 4.9 GB |
+
+- **v1 stores more per second and needs less than half the memory.** The likely reasons: v2 writes each message to two tables, waits for the disk, and has one `history` service doing all of it.
+- **v2 confirms faster under heavy load**, although a v1 confirmation promises less: v1 confirms before the message is safe.
+- **Above what `history` can store, messages wait in Kafka.** They are confirmed and delivered live at full speed, and reach the database later.
+
+All of it shares one machine, so these numbers compare the versions; they do not say what either would do on real servers.
 
 ## Where this came from
 
@@ -52,13 +80,13 @@ client ──▶ gateway ──▶ Kafka ──▶ history consumer ──▶ Ca
    ◀── "success" ◀──────┘             └── marks the batch done only after it is stored
 ```
 
-1. The gateway replies "success" only after Kafka confirms it has the message. If Kafka is unreachable or does not confirm within 12 seconds, the client gets an error and can retry. With the single Kafka here, about 8,100 of 20,000 messages were refused this way while it restarted.
+1. The gateway replies "success" only after Kafka confirms it has the message. If Kafka is unreachable or does not confirm within 12 seconds, the client gets an error and can retry. With a single Kafka, about 8,100 of 20,000 messages were refused this way while it restarted; with three, none.
 2. The history consumer writes each batch to Cassandra, then marks it done in Kafka. If it crashes in between, the batch is written again.
 3. Writing a message twice changes nothing, because its database key comes from the message itself.
 4. If Cassandra is down, the consumer keeps retrying and the messages wait in Kafka, for up to 7 days.
 5. Cassandra confirms a write only once its commit log is on disk. With its default setting, killing it lost 58 of 24,000 confirmed messages.
 
-**What this does not cover:** the local setup runs one copy of Kafka and Cassandra, so a dead disk or a power cut can still lose data. A client that retries after an error can create a second copy; both carry its `clientMessageId`, so readers can spot them.
+**What this does not cover:** by default one copy of Kafka and Cassandra runs, so a dead disk or a power cut can lose data. The [three-node setup](#three-nodes) keeps three copies, but on one machine. Redis always has one copy. A client that retries after an error can create a second copy; both carry its `clientMessageId`, so readers can spot them.
 
 ## How v2 delivers and counts
 
@@ -113,6 +141,16 @@ curl "http://localhost:9091/rooms/1/messages?limit=10"
 curl "http://localhost:9091/stats/top?by=rooms"
 ```
 
+### Three nodes
+
+Three Kafka brokers and three Cassandra nodes. Needs about 6 GB of memory for Docker, and an empty start:
+
+```bash
+docker compose down -v
+export COMPOSE_FILE=compose.yml:compose.cluster.yml
+docker compose up -d --build --wait
+```
+
 ### v1
 
 ```bash
@@ -130,6 +168,15 @@ mvn -f load-testing/custom-client package
 ```
 
 The client numbers every message and records which ones the gateway acknowledged. The script breaks something halfway through, waits for the pipeline to settle, and compares that list with the database. For v2 it also listens on the second gateway, as a real client would, and checks that every confirmed message arrives and that the counters match. Results are appended to [`load-testing/results/`](load-testing/results/).
+
+Two scripts run it many times. Both need only Docker, and `DOCKER_HOST=ssh://user@host` runs them on another machine:
+
+```bash
+./load-testing/chaos.sh        # breaks each part of the three-node stack, 3 times each
+./load-testing/benchmark.sh    # speed of v1, v2 and v2 with three nodes
+```
+
+`benchmark.sh` first removes any running ChatFlow stack and its data.
 
 ## v1 course load tests (EC2, April 2026)
 
