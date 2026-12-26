@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [gateway-server, message-processor, load-testing/custom-client]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - run: mvn -B -pl ${{ matrix.module }} -am verify
+
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - run: mvn -q -B -pl load-testing/custom-client package
+      - run: docker compose up -d --build --wait
+      - name: Kill the history consumer mid-run; no acknowledged message may be lost
+        run: ./load-testing/ledger-run.sh v2 kill-history 500 10
+      - if: failure()
+        run: docker compose logs --tail 100

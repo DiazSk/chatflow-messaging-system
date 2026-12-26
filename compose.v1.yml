@@ -2,7 +2,7 @@
 #
 #   docker compose -f compose.v1.yml up -d --build --wait
 #
-# The code is built from the v1 tag, unmodified. To build a local checkout instead: V1_CONTEXT=. docker compose ...
+# The code is built from the v1 tag, unmodified. To build a local checkout of it instead: V1_CONTEXT=<path> docker compose ...
 # Memory limits are hard caps so the stack can run beside other work.
 name: chatflow-v1
 
