@@ -14,7 +14,7 @@ My first version, on RabbitMQ and MySQL, told clients "saved" too early. I wrote
 | | v1: RabbitMQ, MySQL | v2: Kafka, Cassandra, Redis |
 |---|---|---|
 | Confirmed messages lost when the service that stores them is killed under heavy load | **463 to 13,900** of 240,000, at 20,000/s | **0** of 100,000, at 10,000/s |
-| Lost in 109 failure tests on three copies of Kafka and Cassandra | not built for it | **0** of 1,050,990 |
+| Lost in 109 test runs, 104 with a failure, on three copies of Kafka and Cassandra | not built for it | **0** of 1,050,990 |
 | Stored per second at 20,000/s sent, on one laptop | **18,408** | 11,042 |
 | Half of messages confirmed within, at 20,000/s | 710 ms | **4.5 ms** |
 | Memory in use | **0.9 GB** | 2.2 GB, or 4.9 GB with three copies |
