@@ -116,7 +116,7 @@ v2)
             sleep 1
         done
     }
-    stored() { dc exec -T cassandra cqlsh --request-timeout=60 -e "CONSISTENCY QUORUM; PAGING OFF; SELECT message, WRITETIME(message) FROM chat.messages_by_room" | awk '$1 ~ /^[a-z0-9]+-[0-9]+$/ { print $1, int($3 / 1000) }'; }
+    stored() { dc exec -T cassandra cqlsh --request-timeout=60 -e "CONSISTENCY QUORUM; PAGING 5000; SELECT message, WRITETIME(message) FROM chat.messages_by_room" | awk '$1 ~ /^[a-z0-9]+-[0-9]+$/ { print $1, int($3 / 1000) }'; }
     dead() { :; }
     ;;
 *) echo "$usage" >&2; exit 2 ;;

@@ -19,6 +19,16 @@ if [ ${#rates[@]} = 0 ]; then rates=(1000 5000 10000 20000); fi
 docker build -q -t chatflow-ledger -f load-testing/Dockerfile . >/dev/null
 mkdir -p load-testing/results
 
+# Removes whatever is running from either version, so that no stack is measured beside another.
+# The cluster files name every v2 container, including those a single-node v2 doesn't have.
+clear_all() {
+    local old
+    for old in compose.v1.yml compose.yml:compose.cluster.yml; do
+        docker run --rm -w /repo -v /var/run/docker.sock:/var/run/docker.sock -e "COMPOSE_FILE=$old" \
+            chatflow-ledger docker compose --progress quiet down -v
+    done
+}
+
 for stack in ${STACKS:-v1 v2 v2-cluster}; do
     case "$stack" in
     v1) files=compose.v1.yml network=chatflow-v1_default addresses=(-e GATEWAY=gateway:8080 -e METRICS=processor:9091) ;;
@@ -28,7 +38,7 @@ for stack in ${STACKS:-v1 v2 v2-cluster}; do
     esac
     in_stack=(-v /var/run/docker.sock:/var/run/docker.sock -e "COMPOSE_FILE=$files" chatflow-ledger)
     compose() { docker run --rm -w /repo "${in_stack[@]}" docker compose --progress quiet "$@"; }
-    compose down -v
+    clear_all
     compose up -d --build --wait
     for ((i = 0; i <= repeats; i++)); do
         for rate in "${rates[@]}"; do
@@ -40,5 +50,5 @@ for stack in ${STACKS:-v1 v2 v2-cluster}; do
                 { grep '^{"version"' || true; } | sed "s/^{/{\"stack\": \"$stack\", /" | tee -a "$into"
         done
     done
-    compose down -v
 done
+clear_all

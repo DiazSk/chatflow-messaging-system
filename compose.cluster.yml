@@ -57,8 +57,12 @@ services:
   analytics: *processor
   api: *processor
 
+  # Every node has a fixed address. Without one, two nodes that restart together can get each other's.
+  # The third then connects to the wrong one, which answers, so it never looks the address up again,
+  # and Kafka stays unusable until someone restarts it.
   kafka:
     environment: *kafka-env
+    networks: { default: { ipv4_address: 10.77.0.11 } }
 
   kafka2:
     extends: { file: compose.yml, service: kafka }
@@ -67,6 +71,7 @@ services:
       KAFKA_NODE_ID: 2
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka2:9092
     volumes: ["kafka2:/var/lib/kafka/data"]
+    networks: { default: { ipv4_address: 10.77.0.12 } }
 
   kafka3:
     extends: { file: compose.yml, service: kafka }
@@ -75,9 +80,11 @@ services:
       KAFKA_NODE_ID: 3
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka3:9092
     volumes: ["kafka3:/var/lib/kafka/data"]
+    networks: { default: { ipv4_address: 10.77.0.13 } }
 
   cassandra:
     environment: *cassandra-env
+    networks: { default: { ipv4_address: 10.77.0.21 } }
 
   # One after the other: Cassandra nodes must not join at the same time.
   cassandra2:
@@ -85,12 +92,21 @@ services:
     environment: *cassandra-env
     depends_on: { cassandra: { condition: service_healthy } }
     volumes: ["cassandra2:/var/lib/cassandra"]
+    networks: { default: { ipv4_address: 10.77.0.22 } }
 
   cassandra3:
     extends: { file: compose.yml, service: cassandra }
     environment: *cassandra-env
     depends_on: { cassandra2: { condition: service_healthy } }
     volumes: ["cassandra3:/var/lib/cassandra"]
+    networks: { default: { ipv4_address: 10.77.0.23 } }
+
+networks:
+  default:
+    ipam:
+      config:
+        # Containers without a fixed address get one from the upper half.
+        - { subnet: 10.77.0.0/24, ip_range: 10.77.0.128/25 }
 
 volumes:
   kafka2:
