@@ -64,7 +64,8 @@ public final class EventPublisher implements AutoCloseable {
     public CompletableFuture<Void> publish(ChatEvent event) {
         CompletableFuture<Void> saved = new CompletableFuture<>();
         try {
-            producer.send(new ProducerRecord<>(Topics.EVENTS, String.valueOf(event.roomId()), event.toJson()),
+            producer.send(new ProducerRecord<>(Topics.EVENTS, Topics.partition(event.roomId()),
+                            String.valueOf(event.roomId()), event.toJson()),
                     (metadata, error) -> {
                         if (error == null) saved.complete(null);
                         else saved.completeExceptionally(error);

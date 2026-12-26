@@ -15,7 +15,7 @@ x-app: &app
 services:
   mysql:
     image: mysql:8.4
-    # Durability settings match database/provision-db.sh; the buffer pool is smaller to fit a laptop.
+    # Durability settings match v1's database/provision-db.sh; the buffer pool is smaller to fit a laptop.
     command: >
       --innodb-buffer-pool-size=128M --innodb-flush-log-at-trx-commit=2 --performance-schema=OFF
     environment:

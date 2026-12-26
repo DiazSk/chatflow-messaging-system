@@ -2,8 +2,9 @@
 # Does an acknowledged message survive a failure? Sends numbered messages at a fixed rate, breaks
 # something halfway through, waits for the pipeline to settle, then compares the acknowledged IDs
 # with what is in the database. Appends one JSON line to results/<version>-ledger.jsonl.
-# For v2, exits with an error if anything acknowledged was lost or stored twice, or if a client was
-# left without an answer while its gateway was up.
+# For v2 it also listens on a second gateway and compares the room counters with the rows stored. It
+# exits with an error if anything acknowledged was lost, stored twice, miscounted or never delivered,
+# or if a client was left without an answer while its gateway was up.
 #
 #   ./ledger-run.sh <v1|v2> <fault> [msgs-per-sec] [seconds]
 #
@@ -12,10 +13,11 @@
 #   kill-<service>   SIGKILL it, start it again at once
 #   pause-<service>  SIGKILL it, start it again after 75 s, as in a slow deploy
 #
-# Services: v1 has processor, rabbitmq, mysql, gateway. v2 has history, kafka, cassandra, gateway.
+# Services: v1 has processor, rabbitmq, mysql, gateway. v2 has gateway (sending),
+# gateway2 (listening), kafka, cassandra, redis, history, fanout, analytics, api.
 #
 # Needs that version running (compose.v1.yml or compose.yml) and the client jar
-# (mvn -pl load-testing/custom-client package). Empties the message tables of the test stack.
+# (mvn -f load-testing/custom-client package). Empties the message tables of the test stack.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -33,6 +35,7 @@ kill9() { dc kill -s KILL "$1" >/dev/null 2>&1; }
 case "$version" in
 v1)
     url=ws://localhost:18080/chat/
+    listen=()
     cpus="${MYSQL_CPUS:-$(docker info -f '{{.NCPU}}')}" # lower it to make the database slower than the traffic
     dc() { docker compose -f compose.v1.yml "$@"; }
     sql() { dc exec -T -e MYSQL_PWD=chatflow-local mysql mysql -uchatflow -N chatflow -e "$1"; }
@@ -67,6 +70,7 @@ print(json.dumps({"mysqlCpus": float(sys.argv[1]), "bufferedAtFault": json.load(
     ;;
 v2)
     url=ws://localhost:8080/chat/
+    listen=(ws://localhost:8084/chat/ http://localhost:9091)
     dc() { docker compose -f compose.yml "$@"; }
     kafka_tool() { dc exec -T -e KAFKA_HEAP_OPTS=-Xmx64m kafka "/opt/kafka/bin/$1" --bootstrap-server localhost:9092 "${@:2}"; }
 
@@ -77,16 +81,19 @@ v2)
             if [ "$SECONDS" -gt "$deadline" ]; then cat "$out/reset.err" >&2; exit 1; fi
             sleep 1
         done
+        settle
+        counted > "$out/counted.before"
     }
     context() { echo '{}'; }
-    # Settled = the history consumer has marked every message in Kafka as stored.
+    counted() { dc exec -T redis redis-cli zrange stats:rooms 0 -1 withscores | awk 'NR % 2 == 0 { n += $1 } END { print n + 0 }'; }
+    # Settled = every consumer has marked every message in Kafka as done.
     settle() {
         local deadline=$((SECONDS + 300)) lag
         while :; do
-            lag="$(kafka_tool kafka-consumer-groups.sh --describe --group history 2>/dev/null |
-                awk '$2 == "chat.events" { n++; lag += ($4 == "-") ? $5 : $6 } END { print n ? lag : "unknown" }')"
+            lag="$(kafka_tool kafka-consumer-groups.sh --describe --group history --group fanout --group analytics 2>/dev/null |
+                awk '$2 == "chat.events" { n++; lag += ($4 == "-") ? $5 : $6 } END { print (n == 36 ? lag : "unknown") }')"
             [ "$lag" = 0 ] && return
-            if [ "$SECONDS" -gt "$deadline" ]; then echo "history did not catch up, lag: $lag" >&2; exit 1; fi
+            if [ "$SECONDS" -gt "$deadline" ]; then echo "consumers did not catch up, lag: $lag" >&2; exit 1; fi
             sleep 1
         done
     }
@@ -106,8 +113,8 @@ out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 reset
 
-java -cp load-testing/custom-client/target/chatflow-client-1.0-SNAPSHOT.jar \
-    com.chatflow.client.Ledger "$url" "$rate" "$seconds" "$out" &
+java -jar load-testing/custom-client/target/chatflow-client-1.0-SNAPSHOT.jar \
+    "$url" "$rate" "$seconds" "$out" ${listen[@]+"${listen[@]}"} &
 client=$!
 sleep $((seconds / 2 + 1))
 context > "$out/context.json"
@@ -119,6 +126,7 @@ if [ "$action" != none ]; then
 fi
 wait "$client"
 settle
+if [ "$version" = v2 ]; then counted > "$out/counted.after"; fi
 
 export LC_ALL=C
 stored | sort > "$out/stored.txt"
@@ -142,6 +150,9 @@ result.update(
     ofWhichInDeadLetterTable=sum(i in dlq for i in missing),
     lost=sum(i not in dlq for i in missing),
 )
+if version == "v2":
+    counted = [int(float(open(f"{out}/counted.{when}").read())) for when in ("before", "after")]
+    result["counted"] = counted[1] - counted[0]
 print(json.dumps(result))
 PY
 
@@ -151,6 +162,10 @@ if [ "$version" = v2 ]; then
 r = json.load(open(sys.argv[1]))
 if r["acked"] == 0 or r["lost"] or r["duplicatesStored"]:
     sys.exit("FAILED: an acknowledged message was lost or stored twice")
-if r["noReply"] and "gateway" not in r["fault"]:
+if r["counted"] != r["stored"]:
+    sys.exit("FAILED: %d messages counted, %d stored" % (r["counted"], r["stored"]))
+if r["notDelivered"]:
+    sys.exit("FAILED: %d acknowledged messages never reached the listener" % r["notDelivered"])
+if r["noReply"] and not r["fault"].endswith("-gateway"):
     sys.exit("FAILED: %d messages got no answer" % r["noReply"])' "$out/result.json"
 fi

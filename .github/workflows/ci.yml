@@ -35,9 +35,12 @@ jobs:
           distribution: temurin
           java-version: 21
           cache: maven
-      - run: mvn -q -B -pl load-testing/custom-client package
+      - run: mvn -q -B -f load-testing/custom-client package
       - run: docker compose up -d --build --wait
-      - name: Kill the history consumer mid-run; no acknowledged message may be lost
+      # Every acknowledged message must be stored once, counted once and delivered.
+      - name: Kill the history consumer mid-run
         run: ./load-testing/ledger-run.sh v2 kill-history 500 10
+      - name: Kill Redis mid-run
+        run: ./load-testing/ledger-run.sh v2 kill-redis 500 10
       - if: failure()
         run: docker compose logs --tail 100

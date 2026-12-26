@@ -1,7 +1,9 @@
 package com.chatflow.gateway;
 
 import com.chatflow.common.ChatEvent;
+import com.chatflow.common.Topics;
 import org.java_websocket.WebSocket;
+import org.java_websocket.WebSocketImpl;
 import org.java_websocket.exceptions.WebsocketNotConnectedException;
 import org.java_websocket.handshake.ClientHandshake;
 import org.java_websocket.server.WebSocketServer;
@@ -10,26 +12,41 @@ import com.google.gson.JsonParseException;
 
 import java.net.InetSocketAddress;
 import java.time.Instant;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Validates client messages and publishes them. A client is told "success" only after Kafka has
  * saved its message.
+ *
+ * Clients also receive, without asking:
+ *   {"type":"message","event":{...}}  a message in their room, from any gateway, possibly more than once
+ *   {"type":"resync"}                 messages may have been missed: fetch them from the read API
  */
 public class ChatServer extends WebSocketServer {
 
     private final Gson gson = new Gson();
     private final EventPublisher publisher;
+    private final LiveMessages live;
+    private final Map<Integer, Set<WebSocket>> rooms = new ConcurrentHashMap<>();
+
+    private static final String RESYNC = "{\"type\":\"resync\"}";
+    /** Unsent messages one slow client may hold in memory before it is disconnected to catch up later. */
+    private static final int MAX_UNSENT = 10_000;
 
     // Metrics
     private final AtomicLong totalReceived = new AtomicLong(0);
     private final AtomicLong totalPublished = new AtomicLong(0);
     private final AtomicLong totalErrors = new AtomicLong(0);
 
-    public ChatServer(int port, EventPublisher publisher) {
+    public ChatServer(int port, EventPublisher publisher, String redisHost, int redisPort) {
         super(new InetSocketAddress(port));
+        setTcpNoDelay(true); // otherwise small replies wait for the client to confirm the previous one
         this.publisher = publisher;
+        this.live = new LiveMessages(redisHost, redisPort, this::deliver, () -> broadcast(RESYNC));
     }
 
     @Override
@@ -44,6 +61,12 @@ public class ChatServer extends WebSocketServer {
         }
         // Store validated roomId as attachment for easy access in onMessage
         conn.setAttachment(roomId);
+        Set<WebSocket> room = rooms.computeIfAbsent(Integer.parseInt(roomId), k -> ConcurrentHashMap.newKeySet());
+        room.add(conn);
+        if (!conn.isOpen()) room.remove(conn); // closed meanwhile, so onClose may already have run
+        // After joining, so that nothing falls between what the client fetches and what it is sent.
+        // If this gateway is not listening yet, everyone gets this once it is.
+        if (live.isListening()) send(conn, RESYNC);
         System.out.println("New connection: " + conn.getRemoteSocketAddress() + " | room: " + roomId);
     }
 
@@ -83,14 +106,29 @@ public class ChatServer extends WebSocketServer {
         });
     }
 
+    private void deliver(int roomId, String event) {
+        Set<WebSocket> room = rooms.getOrDefault(roomId, Set.of());
+        for (WebSocket conn : room) {
+            if (((WebSocketImpl) conn).outQueue.size() > MAX_UNSENT) {
+                room.remove(conn);
+                conn.closeConnection(1013, "too slow, reconnect and catch up");
+            }
+        }
+        broadcast("{\"type\":\"message\",\"event\":" + event + "}", room);
+    }
+
     private void reject(WebSocket conn, ChatMessage message, String reason) {
         totalErrors.incrementAndGet();
         reply(conn, new ServerResponse(message, null, Instant.now().toString(), "error", reason));
     }
 
     private void reply(WebSocket conn, ServerResponse response) {
+        send(conn, gson.toJson(response));
+    }
+
+    private void send(WebSocket conn, String text) {
         try {
-            conn.send(gson.toJson(response));
+            conn.send(text);
         } catch (WebsocketNotConnectedException clientLeft) {
             // Nobody to tell. The message is saved or not regardless.
         }
@@ -115,7 +153,7 @@ public class ChatServer extends WebSocketServer {
         if (roomId == null || roomId.isEmpty()) return false;
         try {
             int parsed = Integer.parseInt(roomId);
-            return parsed >= 1 && parsed <= 20;
+            return parsed >= 1 && parsed <= Topics.ROOMS;
         } catch (NumberFormatException e) {
             return false;
         }
@@ -184,6 +222,9 @@ public class ChatServer extends WebSocketServer {
 
     @Override
     public void onClose(WebSocket conn, int code, String reason, boolean remote) {
+        String roomId = conn.getAttachment();
+        Set<WebSocket> room = roomId == null ? null : rooms.get(Integer.parseInt(roomId));
+        if (room != null) room.remove(conn);
         System.out.println("Connection closed: " + conn.getRemoteSocketAddress());
     }
 
@@ -195,7 +236,17 @@ public class ChatServer extends WebSocketServer {
     @Override
     public void onStart() {
         System.out.println("ChatServer started on port: " + getPort());
+        Thread.ofPlatform().daemon().name("live-messages").start(live);
     }
+
+    @Override
+    public void stop(int timeout, String closeMessage) throws InterruptedException {
+        live.close();
+        super.stop(timeout, closeMessage);
+    }
+
+    /** False while Redis is unreachable. Messages are still accepted then. */
+    public boolean isDeliveringLive() { return live.isListening(); }
 
     // Metrics getters for health endpoint
     public long getTotalReceived() { return totalReceived.get(); }

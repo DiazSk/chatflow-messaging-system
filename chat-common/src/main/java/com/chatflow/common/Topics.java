@@ -17,7 +17,19 @@ public final class Topics {
 
     private static final int PARTITIONS = 12;
 
+    /** Rooms are numbered 1 to this. */
+    public static final int ROOMS = 20;
+
+    /** Redis channels that carry each room's live messages, and the pattern that matches them all. */
+    public static final String LIVE_CHANNEL = "room:";
+    public static final String LIVE_CHANNELS = LIVE_CHANNEL + "*";
+
     private Topics() { }
+
+    /** Where a room's events are, so a reader can check how far that room has been stored. */
+    public static int partition(int roomId) {
+        return roomId % PARTITIONS;
+    }
 
     /** Creates the topics if missing. With 3 or more replicas, a write needs 2 of them to count as saved. */
     public static void ensure(String bootstrapServers, short replicas) throws InterruptedException {

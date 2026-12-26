@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
  * Starts the gateway. Environment variables:
  *   KAFKA_BOOTSTRAP  Kafka address (default localhost:9092)
  *   KAFKA_REPLICAS   copies of each topic, used when creating them (default 1)
+ *   REDIS_HOST       Redis address (default localhost)
  *   WS_PORT          WebSocket port (default 8080)
  *   HTTP_PORT        health check port (default 8081)
  */
@@ -20,13 +21,14 @@ public class Main {
         Topics.ensure(kafka, Short.parseShort(env("KAFKA_REPLICAS", "1")));
 
         EventPublisher publisher = new EventPublisher(kafka);
-        ChatServer server = new ChatServer(Integer.parseInt(env("WS_PORT", "8080")), publisher);
+        ChatServer server = new ChatServer(Integer.parseInt(env("WS_PORT", "8080")), publisher,
+                env("REDIS_HOST", "localhost"), 6379);
         server.start();
 
         HttpServer http = HttpServer.create(new InetSocketAddress(Integer.parseInt(env("HTTP_PORT", "8081"))), 0);
         http.createContext("/health", exchange -> {
-            byte[] body = String.format("{\"status\":\"healthy\",\"received\":%d,\"saved\":%d,\"errors\":%d}",
-                    server.getTotalReceived(), server.getTotalPublished(), server.getTotalErrors())
+            byte[] body = String.format("{\"status\":\"healthy\",\"received\":%d,\"saved\":%d,\"errors\":%d,\"live\":%b}",
+                    server.getTotalReceived(), server.getTotalPublished(), server.getTotalErrors(), server.isDeliveringLive())
                     .getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().set("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, body.length);

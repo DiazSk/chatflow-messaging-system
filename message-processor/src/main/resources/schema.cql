@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS chat.messages_by_room (
     message_type      text,
     sent_at           timestamp,
     PRIMARY KEY ((room_id, day), created_at, message_id)
-) WITH CLUSTERING ORDER BY (created_at DESC, message_id ASC);
+) WITH CLUSTERING ORDER BY (created_at DESC, message_id DESC);
 
 -- "Everything one user said, newest first." month is the first day of that month.
 CREATE TABLE IF NOT EXISTS chat.messages_by_user (
@@ -29,8 +29,16 @@ CREATE TABLE IF NOT EXISTS chat.messages_by_user (
     message_id        uuid,
     client_message_id text,
     room_id           int,
+    username          text,
     message           text,
     message_type      text,
     sent_at           timestamp,
     PRIMARY KEY ((user_id, month), created_at, message_id)
-) WITH CLUSTERING ORDER BY (created_at DESC, message_id ASC);
+) WITH CLUSTERING ORDER BY (created_at DESC, message_id DESC);
+
+-- "Which days does this room have messages on?" Saves reading an empty partition for every quiet day.
+CREATE TABLE IF NOT EXISTS chat.room_days (
+    room_id int,
+    day     date,
+    PRIMARY KEY (room_id, day)
+) WITH CLUSTERING ORDER BY (day DESC);

@@ -1,36 +1,81 @@
-# ChatFlow v2: gateway -> Kafka -> history consumer -> Cassandra. One node of each, for development.
+# ChatFlow v2, for development: two gateways, one of everything else.
+#
+#   gateways -> Kafka -> history   -> Cassandra -> api
+#                     -> analytics -> Redis     -> api
+#                     -> fanout    -> Redis     -> gateways
 #
 #   docker compose up -d --build --wait
 #
-# Memory limits are hard caps, about 2 GB in total.
+# Send to ws://localhost:8080/chat/room1, listen on ws://localhost:8084/chat/room1, read from
+# http://localhost:9091/rooms/1/messages. Memory limits are hard caps.
 name: chatflow
 
 x-app: &app
-  # Both wait for Kafka and Cassandra themselves; this covers the case where they give up.
+  # Each waits for Kafka and Cassandra itself; this covers the case where it gives up.
   restart: on-failure
   mem_limit: 256m
-  environment:
+  environment: &env
     KAFKA_BOOTSTRAP: kafka:9092
     CASSANDRA_HOST: cassandra
+    REDIS_HOST: redis
     JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=50
+
+x-gateway: &gateway
+  <<: *app
+  image: chatflow-gateway
+  build: { context: ., args: { MODULE: gateway-server } }
+  depends_on: { kafka: { condition: service_healthy }, redis: { condition: service_started } }
+  healthcheck:
+    test: curl -fs http://localhost:8081/health
+    interval: 3s
+    retries: 20
+
+x-processor: &processor
+  <<: *app
+  image: chatflow-processor
+  build: { context: ., args: { MODULE: message-processor } }
+  depends_on:
+    kafka: { condition: service_healthy }
+    cassandra: { condition: service_healthy }
+    redis: { condition: service_started }
 
 services:
   gateway:
-    <<: *app
-    build: { context: ., args: { MODULE: gateway-server } }
+    <<: *gateway
     ports: ["127.0.0.1:8080:8080", "127.0.0.1:8081:8081"]
-    depends_on: { kafka: { condition: service_healthy } }
+
+  gateway2:
+    <<: *gateway
+    ports: ["127.0.0.1:8084:8080", "127.0.0.1:8085:8081"]
+
+  history:
+    <<: *processor
+    environment: { <<: *env, ROLE: history }
+
+  fanout:
+    <<: *processor
+    environment: { <<: *env, ROLE: fanout }
+
+  analytics:
+    <<: *processor
+    environment: { <<: *env, ROLE: analytics }
+
+  api:
+    <<: *processor
+    environment: { <<: *env, ROLE: api }
+    ports: ["127.0.0.1:9091:9091"]
     healthcheck:
-      test: curl -fs http://localhost:8081/health
+      test: curl -fs http://localhost:9091/health
       interval: 3s
       retries: 20
 
-  history:
-    <<: *app
-    build: { context: ., args: { MODULE: message-processor } }
-    depends_on:
-      kafka: { condition: service_healthy }
-      cassandra: { condition: service_healthy }
+  redis:
+    image: redis:7.4-alpine
+    mem_limit: 64m
+    # Writes to disk every second. A crash can undo the last second of counting, and the positions
+    # stored with the counters go back by the same amount, so that second is counted again.
+    command: redis-server --appendonly yes --appendfsync everysec
+    volumes: ["redis:/data"]
 
   kafka:
     image: apache/kafka:4.3.2
@@ -79,5 +124,6 @@ services:
       retries: 30
 
 volumes:
+  redis:
   kafka:
   cassandra:
