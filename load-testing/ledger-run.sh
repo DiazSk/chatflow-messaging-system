@@ -12,7 +12,7 @@
 # Faults:
 #   none             control run
 #   kill-<service>   SIGKILL it, start it again at once
-#   pause-<service>  SIGKILL it, start it again after 75 s, as in a slow deploy
+#   pause-<service>  SIGKILL it, start it again after 75 s (PAUSE_SECONDS), as in a slow deploy
 # Join services with + to hit several at once: kill-kafka2+kafka3
 #
 # Services: v1 has processor, rabbitmq, mysql, gateway. v2 has gateway (sending),
@@ -94,6 +94,12 @@ v2)
             if [ "$SECONDS" -gt "$deadline" ]; then cat "$out/reset.err" >&2; exit 1; fi
             sleep 1
         done
+        # A broker that was down for the run before may still be copying what it missed, and until it is
+        # done Kafka may refuse messages.
+        until behind="$(kafka_tool kafka-topics.sh --describe --under-replicated-partitions 2>"$out/reset.err")" && [ -z "$behind" ]; do
+            if [ "$SECONDS" -gt "$deadline" ]; then echo "Kafka is not back in sync: $behind" >&2; cat "$out/reset.err" >&2; exit 1; fi
+            sleep 1
+        done
         settle
         counted > "$out/counted.before"
     }
@@ -140,7 +146,7 @@ echo '{}' > "$out/load.json"
 
 if [ "$action" != none ]; then
     kill9 "${services[@]}"
-    if [ "$action" = pause ]; then sleep 75; fi
+    if [ "$action" = pause ]; then sleep "${PAUSE_SECONDS:-75}"; fi
     start "${services[@]}"
 else
     load > "$out/load.json" # takes 2 s, which would delay a fault

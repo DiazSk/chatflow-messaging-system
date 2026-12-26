@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpServer;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.security.Security;
 
 /**
  * Starts the gateway. Environment variables:
@@ -17,6 +18,9 @@ import java.nio.charset.StandardCharsets;
 public class Main {
 
     public static void main(String[] args) throws Exception {
+        // Java remembers for 10 s that a name was not found. A crashed service's name can vanish until it is
+        // back, so one lookup in between kept live messages waiting long after Redis had returned.
+        Security.setProperty("networkaddress.cache.negative.ttl", "1");
         String kafka = env("KAFKA_BOOTSTRAP", "localhost:9092");
         Topics.ensure(kafka, Short.parseShort(env("KAFKA_REPLICAS", "1")));
 

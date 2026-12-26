@@ -1,6 +1,7 @@
 package com.chatflow.processor;
 
 import com.chatflow.common.ChatEvent;
+import com.chatflow.common.KafkaClients;
 import com.chatflow.common.Topics;
 import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -57,13 +58,12 @@ public final class Counters implements Runnable, AutoCloseable {
 
     public Counters(String bootstrapServers, String groupId, UnifiedJedis redis) {
         this.redis = redis;
-        consumer = new KafkaConsumer<>(Map.of(
-                "bootstrap.servers", bootstrapServers,
+        consumer = new KafkaConsumer<>(KafkaClients.config(bootstrapServers, Map.of(
                 "group.id", groupId,
                 "enable.auto.commit", false,
                 "auto.offset.reset", "earliest",
                 "session.timeout.ms", 10_000,
-                "max.poll.records", 500), new ByteArrayDeserializer(), new ByteArrayDeserializer());
+                "max.poll.records", 500)), new ByteArrayDeserializer(), new ByteArrayDeserializer());
     }
 
     /** Runs until {@link #close()}. */

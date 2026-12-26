@@ -1,6 +1,7 @@
 package com.chatflow.processor;
 
 import com.chatflow.common.ChatEvent;
+import com.chatflow.common.KafkaClients;
 import com.chatflow.common.Topics;
 import com.google.gson.Gson;
 import com.sun.net.httpserver.HttpExchange;
@@ -55,8 +56,9 @@ public final class Api implements AutoCloseable {
         this.store = store;
         this.redis = redis;
         this.historyGroup = historyGroup;
-        kafka = Admin.create(Map.of("bootstrap.servers", bootstrapServers, "default.api.timeout.ms", 5_000,
-                "request.timeout.ms", 3_000));
+        kafka = Admin.create(KafkaClients.config(bootstrapServers, Map.of(
+                "default.api.timeout.ms", 5_000,
+                "request.timeout.ms", 3_000)));
         http = HttpServer.create(new InetSocketAddress(port), 0);
         http.setExecutor(threads);
         http.createContext("/", this::handle);

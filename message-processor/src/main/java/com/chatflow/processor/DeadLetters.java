@@ -1,5 +1,6 @@
 package com.chatflow.processor;
 
+import com.chatflow.common.KafkaClients;
 import com.chatflow.common.Topics;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.KafkaProducer;
@@ -16,11 +17,10 @@ final class DeadLetters implements AutoCloseable {
     private final KafkaProducer<byte[], byte[]> producer;
 
     DeadLetters(String bootstrapServers) {
-        producer = new KafkaProducer<>(Map.of(
-                "bootstrap.servers", bootstrapServers,
+        producer = new KafkaProducer<>(KafkaClients.config(bootstrapServers, Map.of(
                 "acks", "all",
                 "delivery.timeout.ms", 10_000,
-                "request.timeout.ms", 5_000), new ByteArraySerializer(), new ByteArraySerializer());
+                "request.timeout.ms", 5_000)), new ByteArraySerializer(), new ByteArraySerializer());
     }
 
     /** Returns once Kafka has saved the copy, so an unreadable record is not lost either. */

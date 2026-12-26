@@ -1,6 +1,7 @@
 package com.chatflow.processor;
 
 import com.chatflow.common.ChatEvent;
+import com.chatflow.common.KafkaClients;
 import com.chatflow.common.Topics;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
@@ -27,7 +28,7 @@ public final class EventConsumer implements Runnable, AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(EventConsumer.class);
     private static final long FIRST_RETRY_MS = 500;
-    private static final long MAX_RETRY_MS = 10_000; // with the 10 s write timeout, far below max.poll.interval.ms
+    private static final long MAX_RETRY_MS = 2_000; // everyone's live messages wait this out too
 
     private final Consumer<List<ChatEvent>> handler;
     private final Consumer<ConsumerRecord<byte[], byte[]>> unreadable;
@@ -41,14 +42,13 @@ public final class EventConsumer implements Runnable, AutoCloseable {
                          Consumer<ConsumerRecord<byte[], byte[]>> unreadable) {
         this.handler = handler;
         this.unreadable = unreadable;
-        consumer = new KafkaConsumer<>(Map.of(
-                "bootstrap.servers", bootstrapServers,
+        consumer = new KafkaConsumer<>(KafkaClients.config(bootstrapServers, Map.of(
                 "group.id", groupId,
                 "enable.auto.commit", false,
                 "auto.offset.reset", "earliest",
                 // How long a crashed consumer's partitions wait before another one gets them (default 45 s).
                 "session.timeout.ms", 10_000,
-                "max.poll.records", 500), new ByteArrayDeserializer(), new ByteArrayDeserializer());
+                "max.poll.records", 500)), new ByteArrayDeserializer(), new ByteArrayDeserializer());
     }
 
     /** Runs until {@link #close()}. */

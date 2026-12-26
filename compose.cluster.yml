@@ -34,6 +34,9 @@ x-kafka-env: &kafka-env
   # is nearly all of the 10 s a gateway gives a message before refusing it.
   KAFKA_BROKER_SESSION_TIMEOUT_MS: 3000
   KAFKA_BROKER_HEARTBEAT_INTERVAL_MS: 500
+  # Between brokers too: do not wait 10 s for one that does not answer.
+  KAFKA_SOCKET_CONNECTION_SETUP_TIMEOUT_MS: 1000
+  KAFKA_SOCKET_CONNECTION_SETUP_TIMEOUT_MAX_MS: 2000
 
 x-cassandra-env: &cassandra-env
   CASSANDRA_SEEDS: cassandra,cassandra2

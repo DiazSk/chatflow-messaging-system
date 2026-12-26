@@ -1,6 +1,7 @@
 package com.chatflow.gateway;
 
 import com.chatflow.common.ChatEvent;
+import com.chatflow.common.KafkaClients;
 import com.chatflow.common.Topics;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -24,7 +25,6 @@ public final class EventPublisher implements AutoCloseable {
 
     public EventPublisher(String bootstrapServers) {
         Map<String, Object> config = new HashMap<>();
-        config.put("bootstrap.servers", bootstrapServers);
         config.put("acks", "all");               // saved means on every in-sync replica
         config.put("enable.idempotence", true);  // the producer's own retries add no copies
         config.put("linger.ms", 5);
@@ -37,7 +37,7 @@ public final class EventPublisher implements AutoCloseable {
         config.put("max.block.ms", 0);
         // So those details must not be dropped just because nobody wrote for 5 minutes.
         config.put("metadata.max.idle.ms", Duration.ofDays(30).toMillis());
-        producer = new KafkaProducer<>(config, new StringSerializer(), new StringSerializer());
+        producer = new KafkaProducer<>(KafkaClients.config(bootstrapServers, config), new StringSerializer(), new StringSerializer());
         warmUp();
     }
 

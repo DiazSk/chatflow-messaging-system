@@ -36,7 +36,7 @@ public final class Topics {
         Map<String, String> config = Map.of(
                 "min.insync.replicas", replicas >= 3 ? "2" : "1",
                 "retention.ms", String.valueOf(7L * 24 * 60 * 60 * 1000));
-        try (Admin admin = Admin.create(Map.of("bootstrap.servers", bootstrapServers))) {
+        try (Admin admin = Admin.create(KafkaClients.config(bootstrapServers, Map.of()))) {
             for (NewTopic topic : List.of(new NewTopic(EVENTS, PARTITIONS, replicas), new NewTopic(DEAD_LETTERS, 1, replicas))) {
                 try {
                     admin.createTopics(List.of(topic.configs(config))).all().get();
