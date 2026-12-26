@@ -1,0 +1,77 @@
+# ChatFlow v1 (RabbitMQ -> in-memory buffer -> MySQL), kept runnable as the baseline v2 is measured against.
+#
+#   docker compose -f compose.v1.yml up -d --build --wait
+#
+# The code is built from the v1 tag, unmodified. To build a local checkout instead: V1_CONTEXT=. docker compose ...
+# Memory limits are hard caps so the stack can run beside other work.
+name: chatflow-v1
+
+x-app: &app
+  restart: "no" # a killed process must stay dead until the test restarts it
+  depends_on:
+    rabbitmq: { condition: service_healthy }
+    mysql: { condition: service_healthy }
+
+services:
+  mysql:
+    image: mysql:8.4
+    # Durability settings match database/provision-db.sh; the buffer pool is smaller to fit a laptop.
+    command: >
+      --innodb-buffer-pool-size=128M --innodb-flush-log-at-trx-commit=2 --performance-schema=OFF
+    environment:
+      MYSQL_DATABASE: chatflow
+      MYSQL_USER: chatflow
+      MYSQL_PASSWORD: chatflow-local
+      MYSQL_ROOT_PASSWORD: chatflow-local
+    volumes:
+      - ./database/01-init-schema.sql:/docker-entrypoint-initdb.d/01-init-schema.sql:ro
+    mem_limit: 512m
+    healthcheck:
+      # -h127.0.0.1: the init-time server listens on the socket only, so this waits for the real one.
+      test: mysql -h127.0.0.1 -uchatflow -pchatflow-local -e 'SELECT 1 FROM chatflow.messages LIMIT 1'
+      interval: 3s
+      retries: 40
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    mem_limit: 384m
+    healthcheck:
+      test: rabbitmq-diagnostics -q check_port_connectivity
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  gateway:
+    <<: *app
+    build:
+      context: ${V1_CONTEXT:-https://github.com/DiazSk/chatflow-messaging-system.git#v1-rabbitmq-mysql}
+      dockerfile_inline: &dockerfile |
+        FROM maven:3.9-eclipse-temurin-11 AS build
+        ARG MODULE
+        WORKDIR /src
+        COPY $${MODULE}/pom.xml .
+        COPY $${MODULE}/src src
+        RUN mvn -q -B package && cp target/$${MODULE}-1.0-SNAPSHOT.jar /app.jar
+        FROM eclipse-temurin:11-jre
+        COPY --from=build /app.jar /app.jar
+        ENTRYPOINT ["java", "-jar", "/app.jar"]
+      args: { MODULE: gateway-server }
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      JAVA_TOOL_OPTIONS: -Xmx128m
+    ports: ["127.0.0.1:18080:8080"]
+    mem_limit: 256m
+
+  processor:
+    <<: *app
+    build:
+      context: ${V1_CONTEXT:-https://github.com/DiazSk/chatflow-messaging-system.git#v1-rabbitmq-mysql}
+      dockerfile_inline: *dockerfile
+      args: { MODULE: message-processor }
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      DB_HOST: mysql
+      DB_PASS: chatflow-local
+      JAVA_TOOL_OPTIONS: -Xmx256m
+    ports: ["127.0.0.1:19091:9091"]
+    mem_limit: 384m
