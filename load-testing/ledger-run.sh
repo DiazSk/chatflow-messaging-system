@@ -98,7 +98,7 @@ esac
 
 case "$action" in
 none) ;;
-kill|pause) dc config --services | grep -qx "$service" || { echo "$version has no service '$service'" >&2; exit 2; } ;;
+kill|pause) grep -qx "$service" <<<"$(dc config --services)" || { echo "$version has no service '$service'" >&2; exit 2; } ;;
 *) echo "$usage" >&2; exit 2 ;;
 esac
 

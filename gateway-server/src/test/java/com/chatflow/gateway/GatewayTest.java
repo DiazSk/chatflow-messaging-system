@@ -11,7 +11,10 @@ import org.java_websocket.client.WebSocketClient;
 import org.java_websocket.handshake.ServerHandshake;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.MethodOrderer;
+import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestMethodOrder;
 import org.testcontainers.kafka.KafkaContainer;
 
 import java.net.ServerSocket;
@@ -30,6 +33,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Drives the real gateway over a WebSocket against a real Kafka. */
+@TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class GatewayTest {
 
     private static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka-native:4.3.2")
@@ -120,6 +124,24 @@ class GatewayTest {
                 }
             } finally {
                 KAFKA.getDockerClient().unpauseContainerCmd(kafka).exec();
+            }
+        }
+    }
+
+    /** Last, because Kafka does not come back. Unlike a paused broker, a stopped one refuses connections. */
+    @Test
+    @Order(Integer.MAX_VALUE)
+    void aBurstIsAnsweredWhenKafkaIsGone() throws Exception {
+        try (Client client = new Client("room4")) {
+            assertEquals("success", client.ask(message("before", null)).get("status").getAsString());
+            KAFKA.stop();
+            Thread.sleep(2_000); // long enough for Kafka's client to notice and drop what it knew about the topic
+            for (int i = 0; i < 400; i++) client.send(message("burst " + i, null));
+            long deadline = System.nanoTime() + Duration.ofSeconds(16).toNanos();
+            for (int i = 0; i < 400; i++) {
+                JsonObject reply = client.replies.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+                assertNotNull(reply, "only " + i + " of 400 messages were answered");
+                assertEquals("error", reply.get("status").getAsString());
             }
         }
     }

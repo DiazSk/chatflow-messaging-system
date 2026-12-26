@@ -12,6 +12,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 
 /** Writes events to Kafka and reports, per event, whether Kafka has saved it. */
 public final class EventPublisher implements AutoCloseable {
@@ -30,9 +31,11 @@ public final class EventPublisher implements AutoCloseable {
         config.put("compression.type", "lz4");
         config.put("request.timeout.ms", 5_000);
         config.put("delivery.timeout.ms", 10_000);
-        // A full buffer must reject quickly: send() runs on a WebSocket thread shared by many clients.
-        config.put("max.block.ms", 100);
-        // By default a topic unused for 5 minutes is forgotten, and looking it up again can take over 100 ms.
+        // send() must never wait: it runs on a WebSocket thread shared by many clients. With a wait of even
+        // 100 ms, a Kafka outage left thousands of messages queued behind it. If the buffer is full, or the
+        // topic's details are missing, the client gets an error at once.
+        config.put("max.block.ms", 0);
+        // So those details must not be dropped just because nobody wrote for 5 minutes.
         config.put("metadata.max.idle.ms", Duration.ofDays(30).toMillis());
         producer = new KafkaProducer<>(config, new StringSerializer(), new StringSerializer());
         warmUp();
@@ -42,13 +45,14 @@ public final class EventPublisher implements AutoCloseable {
         long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
         while (true) {
             try {
-                producer.partitionsFor(Topics.EVENTS);
+                producer.partitionsFor(Topics.EVENTS); // fails at once until the details have arrived
                 return;
             } catch (KafkaException e) {
                 if (System.nanoTime() > deadline) {
                     producer.close(Duration.ZERO);
                     throw e;
                 }
+                LockSupport.parkNanos(Duration.ofMillis(50).toNanos());
             }
         }
     }
