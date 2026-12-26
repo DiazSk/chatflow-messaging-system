@@ -5,6 +5,9 @@ import redis.clients.jedis.RedisClient;
 
 import java.net.InetSocketAddress;
 import java.security.Security;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.time.Duration;
 import java.util.List;
 import java.util.stream.Stream;
 
@@ -16,6 +19,8 @@ import java.util.stream.Stream;
  *                         fanout     sends messages to all gateways through Redis
  *                         analytics  counts messages per room and user in Redis
  *                         api        answers history and count queries over HTTP
+ *                         migrate    stores the messages Debezium reads from v1's MySQL in Cassandra
+ *                         check      compares v1's MySQL with Cassandra, then exits: 0 if they match
  *   KAFKA_BOOTSTRAP     one or more Kafka addresses, separated by commas (default localhost:9092)
  *   KAFKA_REPLICAS      copies of each topic, used when creating them (default 1)
  *   CASSANDRA_HOST      one or more Cassandra nodes, separated by commas (default localhost)
@@ -23,6 +28,8 @@ import java.util.stream.Stream;
  *   CASSANDRA_REPLICAS  copies of each row, used when creating the keyspace (default 1)
  *   REDIS_HOST          Redis address (default localhost)
  *   HTTP_PORT           port of the api role (default 9091)
+ *   MYSQL_HOST, MYSQL_USER, MYSQL_PASSWORD   v1's database, for the check role
+ *   CHECK_SECONDS       how long the check role waits for both sides to match (default 60)
  */
 public class Main {
 
@@ -39,8 +46,13 @@ public class Main {
         // back, so one lookup in between kept live messages waiting long after Redis had returned.
         Security.setProperty("networkaddress.cache.negative.ttl", "1");
         String role = env("ROLE", HISTORY);
+        if (role.equals("check")) {
+            check();
+            return;
+        }
         String kafka = env("KAFKA_BOOTSTRAP", "localhost:9092");
-        Topics.ensure(kafka, Short.parseShort(env("KAFKA_REPLICAS", "1")));
+        short replicas = Short.parseShort(env("KAFKA_REPLICAS", "1"));
+        Topics.ensure(kafka, replicas);
 
         switch (role) {
             case HISTORY -> {
@@ -68,8 +80,26 @@ public class Main {
                 Runtime.getRuntime().addShutdownHook(new Thread(api::close));
                 System.out.println("api started");
             }
-            default -> throw new IllegalArgumentException("ROLE must be history, fanout, analytics or api, not " + role);
+            case "migrate" -> {
+                Topics.ensureLegacy(kafka, replicas);
+                // Straight to storage: on the main topic, years of old messages would go out to everyone online.
+                try (MessageStore store = store(); DeadLetters deadLetters = new DeadLetters(kafka)) {
+                    EventConsumer migrate = new EventConsumer(kafka, role, Topics.LEGACY, Legacy::read, store::save, deadLetters::add);
+                    run(role, migrate, migrate);
+                }
+            }
+            default -> throw new IllegalArgumentException("ROLE must be history, fanout, analytics, api, migrate or check, not " + role);
         }
+    }
+
+    private static void check() throws Exception {
+        String url = "jdbc:mysql://" + env("MYSQL_HOST", "localhost") + "/chatflow?allowPublicKeyRetrieval=true";
+        boolean match;
+        try (MessageStore store = store();
+             Connection v1 = DriverManager.getConnection(url, env("MYSQL_USER", "migration"), env("MYSQL_PASSWORD", ""))) {
+            match = new MigrationCheck(v1, store).run(Duration.ofSeconds(Long.parseLong(env("CHECK_SECONDS", "60"))));
+        }
+        System.exit(match ? 0 : 1);
     }
 
     private static void run(String role, Runnable consumer, AutoCloseable stop) {

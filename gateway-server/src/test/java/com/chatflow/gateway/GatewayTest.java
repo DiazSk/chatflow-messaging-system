@@ -42,6 +42,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class GatewayTest {
 
     private static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka-native:4.3.2")
+            .withStartupAttempts(3) // this image has crashed while starting
             .withCreateContainerCmdModifier(c -> c.getHostConfig().withMemory(512L << 20));
 
     private static final GenericContainer<?> REDIS = new GenericContainer<>("redis:7.4-alpine").withExposedPorts(6379);

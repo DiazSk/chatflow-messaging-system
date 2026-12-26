@@ -26,10 +26,13 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 
 /** Chat history in Cassandra. */
 public final class MessageStore implements AutoCloseable {
@@ -161,6 +164,19 @@ public final class MessageStore implements AutoCloseable {
         return found;
     }
 
+    /** Hands over every row of messages_by_room or messages_by_user. Reads the whole table: for checks, not for users. */
+    void scan(String table, Consumer<ChatEvent> each) {
+        session.execute("SELECT " + COLUMNS + " FROM chat." + table).forEach(row -> each.accept(event(row)));
+    }
+
+    /** Every day each room is listed as having messages on. */
+    Map<Integer, Set<LocalDate>> roomDays() {
+        Map<Integer, Set<LocalDate>> days = new HashMap<>();
+        session.execute("SELECT room_id, day FROM chat.room_days")
+                .forEach(row -> days.computeIfAbsent(row.getInt(0), room -> new HashSet<>()).add(row.getLocalDate(1)));
+        return days;
+    }
+
     /** Throws if Cassandra does not answer. */
     public void ping() {
         session.execute("SELECT now() FROM system.local");
@@ -176,11 +192,13 @@ public final class MessageStore implements AutoCloseable {
     }
 
     private void read(List<ChatEvent> into, BoundStatement query) {
-        for (Row row : session.execute(query)) {
-            into.add(new ChatEvent(row.getUuid("message_id"), row.getString("client_message_id"), row.getInt("room_id"),
-                    row.getInt("user_id"), row.getString("username"), row.getString("message"), row.getString("message_type"),
-                    row.getInstant("sent_at").toEpochMilli(), row.getInstant("created_at").toEpochMilli()));
-        }
+        session.execute(query).forEach(row -> into.add(event(row)));
+    }
+
+    private static ChatEvent event(Row row) {
+        return new ChatEvent(row.getUuid("message_id"), row.getString("client_message_id"), row.getInt("room_id"),
+                row.getInt("user_id"), row.getString("username"), row.getString("message"), row.getString("message_type"),
+                row.getInstant("sent_at").toEpochMilli(), row.getInstant("created_at").toEpochMilli());
     }
 
     /** Writing null stores a deletion marker, which slows every later read. Leaving the column out does not. */

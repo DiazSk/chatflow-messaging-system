@@ -45,6 +45,20 @@ jobs:
       - if: failure()
         run: docker compose logs --tail 100
 
+  # Moves v1's messages to v2 while v1 takes new ones, and crashes each part of the move.
+  migration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - run: mvn -q -B -f load-testing/custom-client package
+      - run: ./load-testing/migration-run.sh
+
   # Three Kafka brokers and three Cassandra nodes: losing one of either must lose nothing.
   cluster:
     runs-on: ubuntu-latest

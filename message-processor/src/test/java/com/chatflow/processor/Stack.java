@@ -34,6 +34,7 @@ final class Stack {
 
     static final long CREATED_AT = 1_767_323_045_678L; // 2026-01-02
     static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka-native:4.3.2")
+            .withStartupAttempts(3) // this image has crashed while starting
             .withCreateContainerCmdModifier(c -> c.getHostConfig().withMemory(512L << 20));
     static final CassandraContainer CASSANDRA = new CassandraContainer("cassandra:5.0")
             .withEnv("MAX_HEAP_SIZE", "512M").withEnv("HEAP_NEWSIZE", "128M")

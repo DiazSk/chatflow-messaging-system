@@ -64,6 +64,14 @@ Both versions on the same laptop (i7-13700HX, 24 threads, 7.6 GB for Docker), no
 
 All of it shares one machine, so these numbers compare the versions; they do not say what either would do on real servers.
 
+## Moving v1's messages to v2 while v1 runs
+
+[Debezium](https://debezium.io) copies v1's MySQL rows into Kafka, then follows new ones as v1 writes them, and v2 stores them in Cassandra. A separate check reads both databases and compares a count and a checksum for every room and day, and every user and month.
+
+I ran this three times with 100,000 messages in v1 and about 500 more arriving every second, and killed Debezium partway through the copy, the service that stores the rows, Debezium again while it followed new rows, and Kafka. **All 420,261 messages, over the three runs, matched**, while v1 kept taking messages ([raw results](load-testing/results/migration.jsonl)). The check also has to be able to fail: when I changed one row in MySQL while Debezium was down, it named the room and the user, and passed again once Debezium was back. The only cost to v1: MySQL held writes for up to 1.4 seconds each time Debezium started copying.
+
+[How it works and what it does not cover](ARCHITECTURE.md#moving-from-v1-without-stopping-it).
+
 ## Where this came from
 
 I built v1 across the individual assignments of a distributed systems course (CS6650, Northeastern). For the final group assignment I proposed replacing RabbitMQ and MySQL with Kafka, Cassandra and Redis Pub/Sub. The group chose a different design. v2 is the one I proposed, and none of the group's code is in this repo.
@@ -101,7 +109,7 @@ client ──▶ gateway ──▶ Kafka ──▶ history consumer ──▶ Ca
 |---|---|
 | [`chat-common/`](chat-common/) | The message format, topics and channels shared by all services |
 | [`gateway-server/`](gateway-server/) | WebSocket entry point: validates messages, saves them to Kafka, replies, delivers live messages |
-| [`message-processor/`](message-processor/) | Four services in one program, chosen by `ROLE`: `history`, `fanout`, `analytics` and `api` |
+| [`message-processor/`](message-processor/) | Four services in one program, chosen by `ROLE`: `history`, `fanout`, `analytics` and `api`. Also `migrate` and `check`, which move v1's messages |
 | [`load-testing/`](load-testing/) | The loss test, its client and all raw results |
 
 ## Prerequisites
@@ -115,7 +123,7 @@ client ──▶ gateway ──▶ Kafka ──▶ history consumer ──▶ Ca
 mvn verify
 ```
 
-Needs Java 21 and a running Docker: the tests start a real Kafka, Cassandra and Redis. They cover replays, failed writes, outages of each, two consumers fighting over the same messages, clients that stop reading and a 120,000-message backlog.
+Needs Java 21 and a running Docker: the tests start a real Kafka, Cassandra and Redis. They also start MySQL, for the migration check. They cover replays, failed writes, outages of each, two consumers fighting over the same messages, clients that stop reading and a 120,000-message backlog.
 
 ## Run
 
@@ -158,6 +166,23 @@ docker compose -f compose.v1.yml up -d --build --wait
 ```
 
 The gateway listens on `ws://localhost:18080/chat/room{1-20}` and the metrics API on `http://localhost:19091/api/all`. Memory limits add up to about 1.5 GB.
+
+### Moving from v1 to v2
+
+With v1 running, start the copy, then compare the two databases:
+
+```bash
+docker compose -f compose.yml -f compose.migrate.yml up -d --build --wait
+docker compose -f compose.yml -f compose.migrate.yml run --rm check
+```
+
+When the check says `OK`, send people to v2's gateways, stop v1's gateway once its last messages are stored, and run the check once more. Then stop `debezium` and `migrate`. All of this together needs about 5.5 GB of memory for Docker.
+
+The test that crashes each part of the move needs the client jar from [below](#testing-for-message-loss) and about 4 GB:
+
+```bash
+./load-testing/migration-run.sh
+```
 
 ## Testing for message loss
 

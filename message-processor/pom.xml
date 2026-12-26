@@ -26,6 +26,12 @@
             <artifactId>java-driver-core</artifactId>
             <version>4.19.4</version>
         </dependency>
+        <!-- To compare v1's database with Cassandra during a migration. -->
+        <dependency>
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <version>26.10.0</version>
+        </dependency>
         <dependency>
             <groupId>redis.clients</groupId>
             <artifactId>jedis</artifactId>

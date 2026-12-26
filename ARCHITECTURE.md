@@ -96,6 +96,28 @@ Testing this turned up delays and failures that one copy of everything had hidde
 | `history` running but storing nothing | It started before every Cassandra node had its tables, and crashed. The driver's threads kept the process alive, so Docker did not restart it | It waits for the tables, and a failed start ends the process |
 | Clients catching up could get 503 after two Kafka brokers had been down | Kafka refused `history`'s last progress report, and it only reported again after the next message. Until then the API believed messages were missing | It reports again by itself |
 
+## Moving from v1 without stopping it
+
+```
+ v1 MySQL ──▶ Debezium ──▶ Kafka, v1.chatflow.messages ──▶ migrate ──▶ Cassandra
+     └───────────────────────────── check ────────────────────────────────┘
+```
+
+[Debezium](https://debezium.io) copies the rows MySQL already has, then follows its change log, so v1 keeps taking messages and its code does not change. `migrate` turns each row into a v2 message and stores it with the same code as `history`. [`compose.migrate.yml`](compose.migrate.yml) runs both.
+
+- **Old messages have their own topic.** On `chat.events` they would be sent to everyone online as if they were new.
+- **Crashes repeat work, they lose none.** If Debezium dies while copying the existing rows, it copies them all again. A message's key in Cassandra comes from its row, so the second copy changes nothing. For a table that takes hours to copy, Debezium's incremental snapshots can resume instead.
+- **`check` does not trust the copy.** It reads MySQL itself and compares the number of messages and a checksum of their contents with both Cassandra tables, per room and day and per user and month. It works while v1 is running: it compares everything stored before it started, and allows a minute for the last rows to arrive.
+- **Copied messages are marked** with `clientMessageId` `v1-<messageId>`. That is how the check tells them from messages sent to v2 in the meantime.
+
+What to know before using it:
+
+- MySQL refuses writes for a moment while Debezium notes where to start (0.1 to 1.4 seconds in my tests). v1 holds messages in memory meanwhile.
+- v1's times carry no time zone. They are read as UTC, which is right only if v1 ran in UTC.
+- The counters do not include v1's messages. After a crash Debezium writes the same row to Kafka again at a new position, so the position cannot show that it was already counted. They could be counted from Cassandra once the check passes.
+- While both versions run, people on v1 and people on v2 do not see each other's messages live.
+- Messages v1 lost, or cut off at a quote, are not in MySQL, so they cannot be brought back.
+
 ## API
 
 | Request | Answer |

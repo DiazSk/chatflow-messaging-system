@@ -31,7 +31,7 @@ class ProgressReportTest {
 
     @Test
     void historyReportsAgain() throws Exception {
-        reportsAgain(kafka -> new EventConsumer(kafka, events -> { }, record -> { }));
+        reportsAgain(kafka -> new EventConsumer(kafka, Topics.EVENTS, ChatEvent::fromJson, events -> { }, record -> { }));
     }
 
     @Test
