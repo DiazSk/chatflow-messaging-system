@@ -1,34 +1,52 @@
 package com.chatflow.gateway;
 
+import com.chatflow.common.ChatEvent;
+import com.chatflow.common.Topics;
 import org.java_websocket.WebSocket;
+import org.java_websocket.WebSocketImpl;
+import org.java_websocket.exceptions.WebsocketNotConnectedException;
 import org.java_websocket.handshake.ClientHandshake;
 import org.java_websocket.server.WebSocketServer;
 import com.google.gson.Gson;
+import com.google.gson.JsonParseException;
 
 import java.net.InetSocketAddress;
 import java.time.Instant;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * WebSocket server that acts as a MESSAGE PRODUCER.
- * Instead of echoing messages back, it validates and publishes them to RabbitMQ.
- * The consumer application (separate process) handles message distribution.
+ * Validates client messages and publishes them. A client is told "success" only after Kafka has
+ * saved its message.
+ *
+ * Clients also receive, without asking:
+ *   {"type":"message","event":{...}}  a message in their room, from any gateway, possibly more than once
+ *   {"type":"resync"}                 messages may have been missed: fetch them from the read API
  */
 public class ChatServer extends WebSocketServer {
 
     private final Gson gson = new Gson();
-    private final RabbitMQPublisher publisher;
-    private final String serverId;
+    private final EventPublisher publisher;
+    private final LiveMessages live;
+    private final Map<Integer, Set<WebSocket>> rooms = new ConcurrentHashMap<>();
+
+    private static final String RESYNC = "{\"type\":\"resync\"}";
+    /** Unsent messages one slow client may hold in memory before it is disconnected to catch up later. */
+    private static final int MAX_UNSENT = 10_000;
 
     // Metrics
     private final AtomicLong totalReceived = new AtomicLong(0);
     private final AtomicLong totalPublished = new AtomicLong(0);
     private final AtomicLong totalErrors = new AtomicLong(0);
 
-    public ChatServer(int port, RabbitMQPublisher publisher, String serverId) {
+    public ChatServer(int port, EventPublisher publisher, String redisHost, int redisPort) {
         super(new InetSocketAddress(port));
+        setTcpNoDelay(true); // otherwise small replies wait for the client to confirm the previous one
         this.publisher = publisher;
-        this.serverId = serverId;
+        this.live = new LiveMessages(redisHost, redisPort, this::deliver, () -> broadcast(RESYNC));
     }
 
     @Override
@@ -43,66 +61,76 @@ public class ChatServer extends WebSocketServer {
         }
         // Store validated roomId as attachment for easy access in onMessage
         conn.setAttachment(roomId);
+        Set<WebSocket> room = rooms.computeIfAbsent(Integer.parseInt(roomId), k -> ConcurrentHashMap.newKeySet());
+        room.add(conn);
+        if (!conn.isOpen()) room.remove(conn); // closed meanwhile, so onClose may already have run
+        // After joining, so that nothing falls between what the client fetches and what it is sent.
+        // If this gateway is not listening yet, everyone gets this once it is.
+        if (live.isListening()) send(conn, RESYNC);
         System.out.println("New connection: " + conn.getRemoteSocketAddress() + " | room: " + roomId);
     }
 
     @Override
-    public void onMessage(WebSocket conn, String message) {
+    public void onMessage(WebSocket conn, String text) {
         totalReceived.incrementAndGet();
-        
+
+        ChatMessage message;
         try {
-            ChatMessage chatMessage = gson.fromJson(message, ChatMessage.class);
-            String serverTimestamp = Instant.now().toString();
+            message = gson.fromJson(text, ChatMessage.class);
+        } catch (JsonParseException e) {
+            reject(conn, null, "message is not valid JSON");
+            return;
+        }
+        String problem = message == null ? "message is empty" : validateMessage(message);
+        if (problem != null) {
+            reject(conn, message, problem);
+            return;
+        }
 
-            // Validate the message
-            String validationError = validateMessage(chatMessage);
-            if (validationError != null) {
-                ServerResponse response = new ServerResponse(chatMessage, serverTimestamp, "error", validationError);
-                conn.send(gson.toJson(response));
-                totalErrors.incrementAndGet();
+        String room = conn.getAttachment();
+        if (room == null) return; // onOpen refused this room and is closing the connection
+        int roomId = Integer.parseInt(room);
+        ChatEvent event = new ChatEvent(UUID.randomUUID(), message.getClientMessageId(), roomId,
+                Integer.parseInt(message.getUserId()), message.getUsername(), message.getMessage(),
+                message.getMessageType(), Instant.parse(message.getTimestamp()).toEpochMilli(),
+                System.currentTimeMillis());
+
+        publisher.publish(event).whenComplete((ok, error) -> {
+            if (error != null) {
+                reject(conn, message, "Message was not confirmed as saved, please retry");
                 return;
             }
+            totalPublished.incrementAndGet();
+            reply(conn, new ServerResponse(message, event.messageId().toString(),
+                    Instant.ofEpochMilli(event.createdAt()).toString(), "success", null));
+        });
+    }
 
-            // Extract room ID from the WebSocket path
-            String roomId = conn.getAttachment();
-            if (!isValidRoomId(roomId)) {
-                ServerResponse response = new ServerResponse(chatMessage, serverTimestamp, "error",
-                        "Invalid roomId. Use /chat/room{1-20}");
-                conn.send(gson.toJson(response));
-                totalErrors.incrementAndGet();
-                return;
+    private void deliver(int roomId, String event) {
+        Set<WebSocket> room = rooms.getOrDefault(roomId, Set.of());
+        for (WebSocket conn : room) {
+            if (((WebSocketImpl) conn).outQueue.size() > MAX_UNSENT) {
+                room.remove(conn);
+                conn.closeConnection(1013, "too slow, reconnect and catch up");
             }
+        }
+        broadcast("{\"type\":\"message\",\"event\":" + event + "}", room);
+    }
 
-            // Get client IP
-            String clientIp = conn.getRemoteSocketAddress() != null 
-                    ? conn.getRemoteSocketAddress().getAddress().getHostAddress() 
-                    : "unknown";
+    private void reject(WebSocket conn, ChatMessage message, String reason) {
+        totalErrors.incrementAndGet();
+        reply(conn, new ServerResponse(message, null, Instant.now().toString(), "error", reason));
+    }
 
-            // Build the enriched queue message
-            QueueMessage queueMessage = QueueMessage.fromChatMessage(chatMessage, roomId, serverId, clientIp);
-            String queueJson = gson.toJson(queueMessage);
+    private void reply(WebSocket conn, ServerResponse response) {
+        send(conn, gson.toJson(response));
+    }
 
-            // Publish to RabbitMQ
-            boolean published = publisher.publish(queueJson, roomId);
-
-            if (published) {
-                // Acknowledge to the client that message was accepted
-                ServerResponse response = new ServerResponse(chatMessage, serverTimestamp, "success", null);
-                conn.send(gson.toJson(response));
-                totalPublished.incrementAndGet();
-            } else {
-                // Queue unavailable - inform client
-                ServerResponse response = new ServerResponse(chatMessage, serverTimestamp, "error", 
-                        "Message queue unavailable, please retry");
-                conn.send(gson.toJson(response));
-                totalErrors.incrementAndGet();
-            }
-
-        } catch (Exception e) {
-            ServerResponse response = new ServerResponse(null, Instant.now().toString(), "error",
-                    "Internal server error: " + e.getMessage());
-            conn.send(gson.toJson(response));
-            totalErrors.incrementAndGet();
+    private void send(WebSocket conn, String text) {
+        try {
+            conn.send(text);
+        } catch (WebsocketNotConnectedException clientLeft) {
+            // Nobody to tell. The message is saved or not regardless.
         }
     }
 
@@ -125,7 +153,7 @@ public class ChatServer extends WebSocketServer {
         if (roomId == null || roomId.isEmpty()) return false;
         try {
             int parsed = Integer.parseInt(roomId);
-            return parsed >= 1 && parsed <= 20;
+            return parsed >= 1 && parsed <= Topics.ROOMS;
         } catch (NumberFormatException e) {
             return false;
         }
@@ -179,9 +207,14 @@ public class ChatServer extends WebSocketServer {
             return "timestamp is required";
         }
         try {
-            Instant.parse(msg.getTimestamp());
+            Instant.parse(msg.getTimestamp()).toEpochMilli(); // also fails for years too far out to store
         } catch (Exception e) {
             return "timestamp must be a valid ISO 8601 format";
+        }
+
+        String clientMessageId = msg.getClientMessageId();
+        if (clientMessageId != null && (clientMessageId.isEmpty() || clientMessageId.length() > 64)) {
+            return "clientMessageId must be 1-64 characters";
         }
 
         return null;
@@ -189,6 +222,9 @@ public class ChatServer extends WebSocketServer {
 
     @Override
     public void onClose(WebSocket conn, int code, String reason, boolean remote) {
+        String roomId = conn.getAttachment();
+        Set<WebSocket> room = roomId == null ? null : rooms.get(Integer.parseInt(roomId));
+        if (room != null) room.remove(conn);
         System.out.println("Connection closed: " + conn.getRemoteSocketAddress());
     }
 
@@ -199,8 +235,18 @@ public class ChatServer extends WebSocketServer {
 
     @Override
     public void onStart() {
-        System.out.println("ChatServer started on port: " + getPort() + " | serverId: " + serverId);
+        System.out.println("ChatServer started on port: " + getPort());
+        Thread.ofPlatform().daemon().name("live-messages").start(live);
     }
+
+    @Override
+    public void stop(int timeout, String closeMessage) throws InterruptedException {
+        live.close();
+        super.stop(timeout, closeMessage);
+    }
+
+    /** False while Redis is unreachable. Messages are still accepted then. */
+    public boolean isDeliveringLive() { return live.isListening(); }
 
     // Metrics getters for health endpoint
     public long getTotalReceived() { return totalReceived.get(); }

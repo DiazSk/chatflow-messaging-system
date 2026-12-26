@@ -2,7 +2,7 @@
 #
 #   docker compose -f compose.v1.yml up -d --build --wait
 #
-# The code is built from the v1 tag, unmodified. To build a local checkout instead: V1_CONTEXT=. docker compose ...
+# The code is built from the v1 tag, unmodified. To build a local checkout of it instead: V1_CONTEXT=<path> docker compose ...
 # Memory limits are hard caps so the stack can run beside other work.
 name: chatflow-v1
 
@@ -14,8 +14,13 @@ x-app: &app
 
 services:
   mysql:
-    image: mysql:8.4
-    # Durability settings match database/provision-db.sh; the buffer pool is smaller to fit a laptop.
+    # A copy, not a mount, so this also works when Docker runs on another machine.
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM mysql:8.4
+        COPY database/01-init-schema.sql /docker-entrypoint-initdb.d/
+    # Durability settings match v1's database/provision-db.sh; the buffer pool is smaller to fit a laptop.
     command: >
       --innodb-buffer-pool-size=128M --innodb-flush-log-at-trx-commit=2 --performance-schema=OFF
     environment:
@@ -23,8 +28,6 @@ services:
       MYSQL_USER: chatflow
       MYSQL_PASSWORD: chatflow-local
       MYSQL_ROOT_PASSWORD: chatflow-local
-    volumes:
-      - ./database/01-init-schema.sql:/docker-entrypoint-initdb.d/01-init-schema.sql:ro
     mem_limit: 512m
     healthcheck:
       # -h127.0.0.1: the init-time server listens on the socket only, so this waits for the real one.

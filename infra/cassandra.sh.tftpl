@@ -1,0 +1,19 @@
+dnf install -y -q tar gzip shadow-utils util-linux procps-ng java-17-amazon-corretto-headless
+fetch cassandra/5.0.9/apache-cassandra-5.0.9-bin.tar.gz \
+    beaf3df6342ef1a0ccc83fa80214f250b32c35cfbb1af591b00e3fd539eef0915bc3b89f0e7ae73f6d50cbb03f6075c4e4cf32d3c46ff9c33f745542fcc925df
+
+sed -i 's/- seeds: .*/- seeds: "${ips[0]},${ips[1]}"/' /opt/app/conf/cassandra.yaml
+grep -q 'seeds: "${ips[0]}' /opt/app/conf/cassandra.yaml
+
+# The same settings as compose.yml, which explains them: confirm a write only once it is on disk.
+cat > /etc/app.env <<'CONF'
+MAX_HEAP_SIZE="${heap}"
+JVM_OPTS="-Dcassandra.config.allow_system_properties=true -Dcassandra.settings.cluster_name=chatflow -Dcassandra.settings.listen_address=${ips[index]} -Dcassandra.settings.rpc_address=${ips[index]} -Dcassandra.settings.commitlog_sync=group -Dcassandra.settings.commitlog_sync_group_window=10ms -Dcassandra.settings.commitlog_sync_period=0ms -Dcassandra.settings.concurrent_writes=128"
+CONF
+%{ if index > 0 ~}
+
+# One after the other: Cassandra nodes must not join at the same time.
+until (exec 3<>/dev/tcp/${ips[index - 1]}/9042) 2>/dev/null; do sleep 2; done
+%{ endif ~}
+
+start_service /opt/app/bin/cassandra -f

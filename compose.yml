@@ -1,0 +1,138 @@
+# ChatFlow v2, for development: two gateways, one of everything else.
+#
+#   gateways -> Kafka -> history   -> Cassandra -> api
+#                     -> analytics -> Redis     -> api
+#                     -> fanout    -> Redis     -> gateways
+#
+#   docker compose up -d --build --wait
+#
+# Send to ws://localhost:8080/chat/room1, listen on ws://localhost:8084/chat/room1, read from
+# http://localhost:9091/rooms/1/messages. Memory limits are hard caps.
+name: chatflow
+
+x-app: &app
+  # Docker forgets a container's name while it is stopped, and on some machines takes 4 s to say so.
+  # Kafka clients look names up on the thread that sends, so one dead broker held up every message.
+  # These settings (dns_opt, and IPv4 only, below) bring that down to 1 s.
+  # Each waits for Kafka and Cassandra itself; this covers the case where it gives up.
+  restart: on-failure
+  mem_limit: 256m
+  dns_opt: &dns ["timeout:1", "attempts:1"]
+  environment: &env
+    KAFKA_BOOTSTRAP: kafka:9092
+    CASSANDRA_HOST: cassandra
+    REDIS_HOST: redis
+    JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=50 -Djava.net.preferIPv4Stack=true
+
+x-gateway: &gateway
+  <<: *app
+  image: chatflow-gateway
+  build: { context: ., args: { MODULE: gateway-server } }
+  depends_on: { kafka: { condition: service_healthy }, redis: { condition: service_started } }
+  healthcheck:
+    test: curl -fs http://localhost:8081/health
+    interval: 3s
+    retries: 20
+
+x-processor: &processor
+  <<: *app
+  image: chatflow-processor
+  build: { context: ., args: { MODULE: message-processor } }
+  depends_on:
+    kafka: { condition: service_healthy }
+    cassandra: { condition: service_healthy }
+    redis: { condition: service_started }
+
+services:
+  gateway:
+    <<: *gateway
+    ports: ["127.0.0.1:8080:8080", "127.0.0.1:8081:8081"]
+
+  gateway2:
+    <<: *gateway
+    ports: ["127.0.0.1:8084:8080", "127.0.0.1:8085:8081"]
+
+  history:
+    <<: *processor
+    environment: { <<: *env, ROLE: history }
+
+  fanout:
+    <<: *processor
+    environment: { <<: *env, ROLE: fanout }
+
+  analytics:
+    <<: *processor
+    environment: { <<: *env, ROLE: analytics }
+
+  api:
+    <<: *processor
+    environment: { <<: *env, ROLE: api }
+    ports: ["127.0.0.1:9091:9091"]
+    healthcheck:
+      test: curl -fs http://localhost:9091/health
+      interval: 3s
+      retries: 20
+
+  redis:
+    image: redis:7.4-alpine
+    mem_limit: 64m
+    # Writes to disk every second. A crash can undo the last second of counting, and the positions
+    # stored with the counters go back by the same amount, so that second is counted again.
+    command: redis-server --appendonly yes --appendfsync everysec
+    volumes: ["redis:/data"]
+
+  kafka:
+    image: apache/kafka:4.3.2
+    mem_limit: 512m
+    dns_opt: *dns
+    environment:
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx256m
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes: ["kafka:/var/lib/kafka/data"]
+    healthcheck:
+      test: nc -z localhost 9092
+      interval: 2s
+      retries: 30
+
+  cassandra:
+    image: cassandra:5.0
+    mem_limit: 1g
+    dns_opt: *dns
+    # Cassandra locks all the memory it reserves, used or not, when it is allowed to. On a 24-CPU
+    # machine that passed the limit above and it was killed while starting.
+    ulimits: { memlock: 65536 }
+    environment:
+      MAX_HEAP_SIZE: 512M
+      HEAP_NEWSIZE: 128M
+      # First line: skips the waits that let a new node find its neighbours. There are none here.
+      # The rest: confirm a write only once the commit log is on disk. By default Cassandra syncs it
+      # every 10 s and confirms earlier, so killing this node lost writes it had already confirmed.
+      # Each write now waits for the disk, so more of them must be allowed to wait at once (default 32).
+      JVM_OPTS: >-
+        -Dcassandra.skip_wait_for_gossip_to_settle=0 -Dcassandra.ring_delay_ms=1
+        -Dcassandra.config.allow_system_properties=true
+        -Dcassandra.settings.commitlog_sync=group
+        -Dcassandra.settings.commitlog_sync_group_window=10ms
+        -Dcassandra.settings.commitlog_sync_period=0ms
+        -Dcassandra.settings.concurrent_writes=128
+    volumes: ["cassandra:/var/lib/cassandra"]
+    healthcheck:
+      test: cqlsh -e 'SELECT now() FROM system.local'
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+volumes:
+  redis:
+  kafka:
+  cassandra:

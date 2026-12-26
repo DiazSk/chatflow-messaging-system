@@ -1,99 +1,66 @@
 package com.chatflow.gateway;
 
+import com.chatflow.common.Topics;
 import com.sun.net.httpserver.HttpServer;
 
-import java.io.OutputStream;
 import java.net.InetSocketAddress;
-import java.util.UUID;
+import java.nio.charset.StandardCharsets;
+import java.security.Security;
 
 /**
- * Entry point for the ChatFlow gateway server.
- *
- * Configuration via environment variables (with defaults for local dev):
- *   RABBITMQ_HOST     - RabbitMQ host (default: localhost)
- *   RABBITMQ_PORT     - RabbitMQ port (default: 5672)
- *   RABBITMQ_USER     - RabbitMQ username (default: guest)
- *   RABBITMQ_PASS     - RabbitMQ password (default: guest)
- *   CHANNEL_POOL_SIZE - Number of pooled channels (default: 50)
- *   WS_PORT           - WebSocket server port (default: 8080)
- *   HTTP_PORT         - Health check HTTP port (default: 8081)
- *   SERVER_ID         - Unique server identifier (default: auto-generated)
+ * Starts the gateway. Environment variables:
+ *   KAFKA_BOOTSTRAP  Kafka address (default localhost:9092)
+ *   KAFKA_REPLICAS   copies of each topic, used when creating them (default 1)
+ *   REDIS_HOST       Redis address (default localhost)
+ *   WS_PORT          WebSocket port (default 8080)
+ *   HTTP_PORT        health check port (default 8081)
  */
 public class Main {
 
     public static void main(String[] args) throws Exception {
-
-        // Read configuration from environment (or use defaults)
-        String rabbitHost = getEnv("RABBITMQ_HOST", "localhost");
-        int rabbitPort = Integer.parseInt(getEnv("RABBITMQ_PORT", "5672"));
-        String rabbitUser = getEnv("RABBITMQ_USER", "guest");
-        String rabbitPass = getEnv("RABBITMQ_PASS", "guest");
-        int channelPoolSize = Integer.parseInt(getEnv("CHANNEL_POOL_SIZE", "50"));
-        int wsPort = Integer.parseInt(getEnv("WS_PORT", "8080"));
-        int httpPort = Integer.parseInt(getEnv("HTTP_PORT", "8081"));
-        String serverId = getEnv("SERVER_ID", "server-" + UUID.randomUUID().toString().substring(0, 8));
-
-        System.out.println("=== ChatFlow Gateway Server ===");
-        System.out.println("RabbitMQ: " + rabbitHost + ":" + rabbitPort);
-        System.out.println("Channel Pool Size: " + channelPoolSize);
-        System.out.println("Server ID: " + serverId);
-
-        // Initialize RabbitMQ publisher
-        RabbitMQPublisher publisher = new RabbitMQPublisher(
-                rabbitHost, rabbitPort, rabbitUser, rabbitPass, channelPoolSize);
-
-        // Start WebSocket server
-        ChatServer wsServer = new ChatServer(wsPort, publisher, serverId);
-        wsServer.start();
-        System.out.println("WebSocket server started on port " + wsPort);
-
-        // Start HTTP health endpoint
-        HttpServer httpServer = HttpServer.create(new InetSocketAddress(httpPort), 0);
-        
-        httpServer.createContext("/health", exchange -> {
-            String response = String.format(
-                "{\"status\":\"healthy\",\"service\":\"ChatFlow Gateway Server\","
-                + "\"serverId\":\"%s\","
-                + "\"metrics\":{"
-                    + "\"messagesReceived\":%d,"
-                    + "\"messagesPublished\":%d,"
-                    + "\"errors\":%d,"
-                    + "\"queuePublished\":%d,"
-                    + "\"queueFailures\":%d,"
-                    + "\"circuitBreaker\":\"%s\","
-                    + "\"availableChannels\":%d"
-                + "}}",
-                serverId,
-                wsServer.getTotalReceived(),
-                wsServer.getTotalPublished(),
-                wsServer.getTotalErrors(),
-                publisher.getMessagesPublished(),
-                publisher.getPublishFailures(),
-                publisher.getCircuitBreakerState(),
-                publisher.getAvailableChannels()
-            );
-            exchange.getResponseHeaders().set("Content-Type", "application/json");
-            exchange.sendResponseHeaders(200, response.length());
-            OutputStream os = exchange.getResponseBody();
-            os.write(response.getBytes());
-            os.close();
+        // Without this, a failed start leaves the process running and useless: the libraries' own threads keep
+        // it alive, so Docker never restarts it.
+        Thread.currentThread().setUncaughtExceptionHandler((thread, e) -> {
+            e.printStackTrace();
+            Runtime.getRuntime().halt(1);
         });
+        // Java remembers for 10 s that a name was not found. A crashed service's name can vanish until it is
+        // back, so one lookup in between kept live messages waiting long after Redis had returned.
+        Security.setProperty("networkaddress.cache.negative.ttl", "1");
+        String kafka = env("KAFKA_BOOTSTRAP", "localhost:9092");
+        Topics.ensure(kafka, Short.parseShort(env("KAFKA_REPLICAS", "1")));
 
-        httpServer.start();
-        System.out.println("HTTP health endpoint started on port " + httpPort);
+        EventPublisher publisher = new EventPublisher(kafka);
+        ChatServer server = new ChatServer(Integer.parseInt(env("WS_PORT", "8080")), publisher,
+                env("REDIS_HOST", "localhost"), 6379);
+        server.start();
 
-        // Shutdown hook for graceful cleanup
+        HttpServer http = HttpServer.create(new InetSocketAddress(Integer.parseInt(env("HTTP_PORT", "8081"))), 0);
+        http.createContext("/health", exchange -> {
+            byte[] body = String.format("{\"status\":\"healthy\",\"received\":%d,\"saved\":%d,\"errors\":%d,\"live\":%b}",
+                    server.getTotalReceived(), server.getTotalPublished(), server.getTotalErrors(), server.isDeliveringLive())
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            try (var out = exchange.getResponseBody()) {
+                out.write(body);
+            }
+        });
+        http.start();
+
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            System.out.println("Shutting down...");
-            try { wsServer.stop(); } catch (Exception ignored) {}
-            publisher.shutdown();
-            httpServer.stop(0);
-            System.out.println("Shutdown complete.");
+            http.stop(0);
+            publisher.close(); // first, so replies for events in flight still reach their clients
+            try {
+                server.stop(1_000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }));
     }
 
-    private static String getEnv(String key, String defaultValue) {
-        String value = System.getenv(key);
-        return (value != null && !value.isEmpty()) ? value : defaultValue;
+    private static String env(String name, String fallback) {
+        String value = System.getenv(name);
+        return value == null || value.isEmpty() ? fallback : value;
     }
 }

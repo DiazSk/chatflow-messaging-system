@@ -14,6 +14,7 @@ import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.locks.LockSupport;
+import java.util.stream.IntStream;
 
 /**
  * Sends uniquely numbered messages at a fixed rate and records which ones the gateway acknowledged.
@@ -24,14 +25,19 @@ import java.util.concurrent.locks.LockSupport;
  *
  * The ID is the first word of the message text, so any server version can be tested unmodified.
  *
- * Usage: java -cp client.jar com.chatflow.client.Ledger &lt;ws-base-uri&gt; &lt;msgs-per-sec&gt; &lt;seconds&gt; &lt;out-dir&gt;
+ * Given a second gateway and the read API, it also listens there the way a real client would, and
+ * checks that every acknowledged message arrives, live or by catching up.
+ *
+ * Usage: java -jar client.jar &lt;ws-base-uri&gt; &lt;msgs-per-sec&gt; &lt;seconds&gt; &lt;out-dir&gt; [&lt;listen-ws-base-uri&gt; &lt;api-uri&gt;]
  * Writes acked.txt (one ID per line) and client.json. LEDGER_SUFFIX appends text to every message.
  */
 public class Ledger {
 
     private static final int ROOMS = 20;
     private static final long ACK_GRACE_MS = 15_000;
-    private static final long RECONNECT_MS = 500;
+    static final long RECONNECT_MS = 500;
+    /** Long enough for a consumer that was down for 75 s to come back and clear its backlog. */
+    private static final long DELIVERY_GRACE_MS = 150_000;
 
     private final String baseUri;
     private final String runId = Long.toString(System.currentTimeMillis(), 36);
@@ -39,21 +45,30 @@ public class Ledger {
     private final long[] dueNanos;
     private final AtomicInteger acked = new AtomicInteger();
     private final AtomicInteger rejected = new AtomicInteger();
+    private final AtomicLongArray arrivalNanos; // on the listening side; 0 = never arrived
+    private final AtomicInteger caughtUp = new AtomicInteger();
+    private long startedAtMs;
 
     private Ledger(String baseUri, int total) {
         this.baseUri = baseUri;
         this.latencyNanos = new AtomicLongArray(total);
         this.dueNanos = new long[total];
+        this.arrivalNanos = new AtomicLongArray(total);
     }
 
     public static void main(String[] args) throws Exception {
         int rate = Integer.parseInt(args[1]);
         int seconds = Integer.parseInt(args[2]);
-        new Ledger(args[0], rate * seconds).run(rate, Path.of(args[3]));
+        Ledger ledger = new Ledger(args[0], rate * seconds);
+        boolean listen = args.length > 4;
+        if (listen) {
+            for (int room = 1; room <= ROOMS; room++) new Listener(args[4], args[5], room, ledger::onArrival).connect();
+        }
+        ledger.run(rate, Path.of(args[3]), listen);
         System.exit(0); // WebSocket threads are not daemons
     }
 
-    private void run(int rate, Path outDir) throws Exception {
+    private void run(int rate, Path outDir, boolean listen) throws Exception {
         int total = dueNanos.length;
         String suffix = System.getenv().getOrDefault("LEDGER_SUFFIX", "");
         WebSocketClient[] rooms = new WebSocketClient[ROOMS];
@@ -64,6 +79,7 @@ public class Ledger {
         }
 
         int notSent = 0;
+        startedAtMs = System.currentTimeMillis();
         long start = System.nanoTime();
         for (int i = 0; i < total; i++) {
             long due = start + (long) (i * 1e9 / rate);
@@ -101,7 +117,9 @@ public class Ledger {
             Thread.sleep(50);
         }
         for (WebSocketClient c : rooms) c.close();
-        report(outDir, rate, sendSeconds, notSent);
+        deadline = System.currentTimeMillis() + DELIVERY_GRACE_MS;
+        while (listen && notDelivered() > 0 && System.currentTimeMillis() < deadline) Thread.sleep(100);
+        report(outDir, rate, sendSeconds, notSent, listen);
     }
 
     private WebSocketClient client(int room) {
@@ -123,13 +141,33 @@ public class Ledger {
             rejected.incrementAndGet();
             return;
         }
-        String id = reply.getAsJsonObject("originalMessage").get("message").getAsString().split(" ", 2)[0];
-        if (!id.startsWith(runId + "-")) return;
-        int i = Integer.parseInt(id.substring(runId.length() + 1));
-        if (latencyNanos.compareAndSet(i, 0, Math.max(1, now - dueNanos[i]))) acked.incrementAndGet();
+        int i = index(reply.getAsJsonObject("originalMessage").get("message").getAsString());
+        if (i >= 0 && latencyNanos.compareAndSet(i, 0, Math.max(1, now - dueNanos[i]))) acked.incrementAndGet();
     }
 
-    private void report(Path outDir, int rate, double sendSeconds, int notSent) throws Exception {
+    /** Which message of this run a text belongs to, or -1. */
+    private int index(String text) {
+        String id = text.split(" ", 2)[0];
+        return id.startsWith(runId + "-") ? Integer.parseInt(id.substring(runId.length() + 1)) : -1;
+    }
+
+    private void onArrival(String text, boolean live) {
+        int i = index(text);
+        if (i < 0 || !arrivalNanos.compareAndSet(i, 0, Math.max(1, System.nanoTime() - dueNanos[i]))) return;
+        if (!live) caughtUp.incrementAndGet();
+    }
+
+    private long notDelivered() {
+        return IntStream.range(0, dueNanos.length).filter(i -> latencyNanos.get(i) != 0 && arrivalNanos.get(i) == 0).count();
+    }
+
+    private static void percentiles(JsonObject json, String name, long[] sorted, int n) {
+        for (int p : new int[]{50, 95, 99}) {
+            json.addProperty(name + "P" + p + "Ms", n == 0 ? null : sorted[(int) (n * (p / 100.0))] / 10_000 / 100.0);
+        }
+    }
+
+    private void report(Path outDir, int rate, double sendSeconds, int notSent, boolean listen) throws Exception {
         Files.createDirectories(outDir);
         long[] latencies = new long[latencyNanos.length()];
         int n = 0;
@@ -143,6 +181,7 @@ public class Ledger {
         }
         Arrays.sort(latencies, 0, n);
         JsonObject json = new JsonObject();
+        json.addProperty("startedAtMs", startedAtMs);
         json.addProperty("targetRate", rate);
         json.addProperty("offered", latencies.length);
         json.addProperty("sendSeconds", Math.round(sendSeconds * 10) / 10.0);
@@ -150,8 +189,13 @@ public class Ledger {
         json.addProperty("rejected", rejected.get());
         json.addProperty("notSent", notSent);
         json.addProperty("noReply", latencies.length - n - rejected.get() - notSent);
-        for (int p : new int[]{50, 95, 99}) {
-            json.addProperty("ackP" + p + "Ms", n == 0 ? null : latencies[(int) (n * (p / 100.0))] / 10_000 / 100.0);
+        percentiles(json, "ack", latencies, n);
+        json.addProperty("ackMaxMs", n == 0 ? null : latencies[n - 1] / 10_000 / 100.0);
+        if (listen) {
+            json.addProperty("caughtUp", caughtUp.get());
+            json.addProperty("notDelivered", notDelivered());
+            long[] arrivals = IntStream.range(0, dueNanos.length).mapToLong(arrivalNanos::get).filter(l -> l != 0).sorted().toArray();
+            percentiles(json, "delivery", arrivals, arrivals.length);
         }
         Files.writeString(outDir.resolve("client.json"), json + "\n");
         System.out.println(json);

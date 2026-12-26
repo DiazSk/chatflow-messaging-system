@@ -1,0 +1,6 @@
+**/target
+.git
+assets
+graft
+load-testing/artifacts
+load-testing/results

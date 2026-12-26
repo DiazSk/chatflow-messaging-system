@@ -1,0 +1,115 @@
+# Three Kafka brokers and three Cassandra nodes, so that either can lose one and keep working.
+# Adds to compose.yml:
+#
+#   export COMPOSE_FILE=compose.yml:compose.cluster.yml
+#   docker compose up -d --build --wait
+#
+# Kafka: a message is confirmed once 2 of 3 brokers have it. Cassandra: 2 of 3 nodes.
+# All memory limits together: 6.1 GB. Its volumes do not mix with the single-node stack's; run
+# "docker compose down -v" before switching between the two.
+
+x-replicated: &replicated
+  KAFKA_BOOTSTRAP: kafka:9092,kafka2:9092,kafka3:9092
+  KAFKA_REPLICAS: 3
+  CASSANDRA_HOST: cassandra,cassandra2,cassandra3
+  CASSANDRA_REPLICAS: 3
+
+x-gateway: &gateway
+  environment: *replicated
+  depends_on: { kafka2: { condition: service_healthy }, kafka3: { condition: service_healthy } }
+
+x-processor: &processor
+  environment: *replicated
+  depends_on:
+    kafka2: { condition: service_healthy }
+    kafka3: { condition: service_healthy }
+    cassandra2: { condition: service_healthy }
+    cassandra3: { condition: service_healthy }
+
+x-kafka-env: &kafka-env
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093,2@kafka2:9093,3@kafka3:9093
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  # A dead broker's partitions stay without a leader until it is declared dead. The default of 9 s
+  # is nearly all of the 10 s a gateway gives a message before refusing it.
+  KAFKA_BROKER_SESSION_TIMEOUT_MS: 3000
+  KAFKA_BROKER_HEARTBEAT_INTERVAL_MS: 500
+  # Between brokers too: do not wait 10 s for one that does not answer.
+  KAFKA_SOCKET_CONNECTION_SETUP_TIMEOUT_MS: 1000
+  KAFKA_SOCKET_CONNECTION_SETUP_TIMEOUT_MAX_MS: 2000
+
+x-cassandra-env: &cassandra-env
+  CASSANDRA_SEEDS: cassandra,cassandra2
+  # Same as in compose.yml, except that nodes do wait to find each other.
+  JVM_OPTS: >-
+    -Dcassandra.ring_delay_ms=5000
+    -Dcassandra.config.allow_system_properties=true
+    -Dcassandra.settings.commitlog_sync=group
+    -Dcassandra.settings.commitlog_sync_group_window=10ms
+    -Dcassandra.settings.commitlog_sync_period=0ms
+    -Dcassandra.settings.concurrent_writes=128
+
+services:
+  gateway: *gateway
+  gateway2: *gateway
+  history: *processor
+  fanout: *processor
+  analytics: *processor
+  api: *processor
+
+  # Every node has a fixed address. Without one, two nodes that restart together can get each other's.
+  # The third then connects to the wrong one, which answers, so it never looks the address up again,
+  # and Kafka stays unusable until someone restarts it.
+  kafka:
+    environment: *kafka-env
+    networks: { default: { ipv4_address: 10.77.0.11 } }
+
+  kafka2:
+    extends: { file: compose.yml, service: kafka }
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka2:9092
+    volumes: ["kafka2:/var/lib/kafka/data"]
+    networks: { default: { ipv4_address: 10.77.0.12 } }
+
+  kafka3:
+    extends: { file: compose.yml, service: kafka }
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka3:9092
+    volumes: ["kafka3:/var/lib/kafka/data"]
+    networks: { default: { ipv4_address: 10.77.0.13 } }
+
+  cassandra:
+    environment: *cassandra-env
+    networks: { default: { ipv4_address: 10.77.0.21 } }
+
+  # One after the other: Cassandra nodes must not join at the same time.
+  cassandra2:
+    extends: { file: compose.yml, service: cassandra }
+    environment: *cassandra-env
+    depends_on: { cassandra: { condition: service_healthy } }
+    volumes: ["cassandra2:/var/lib/cassandra"]
+    networks: { default: { ipv4_address: 10.77.0.22 } }
+
+  cassandra3:
+    extends: { file: compose.yml, service: cassandra }
+    environment: *cassandra-env
+    depends_on: { cassandra2: { condition: service_healthy } }
+    volumes: ["cassandra3:/var/lib/cassandra"]
+    networks: { default: { ipv4_address: 10.77.0.23 } }
+
+networks:
+  default:
+    ipam:
+      config:
+        # Containers without a fixed address get one from the upper half.
+        - { subnet: 10.77.0.0/24, ip_range: 10.77.0.128/25 }
+
+volumes:
+  kafka2:
+  kafka3:
+  cassandra2:
+  cassandra3:

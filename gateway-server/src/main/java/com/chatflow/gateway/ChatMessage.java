@@ -6,6 +6,9 @@ public class ChatMessage {
     private String message;
     private String timestamp;
     private String messageType;
+    private String clientMessageId; // optional: lets readers spot a retried message
+
+    public String getClientMessageId() { return clientMessageId; }
 
     public String getUserId() { return userId; }
     public void setUserId(String userId) { this.userId = userId; }

@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [gateway-server, message-processor, load-testing/custom-client]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - run: mvn -B -pl ${{ matrix.module }} -am verify
+
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - run: mvn -q -B -f load-testing/custom-client package
+      - run: docker compose up -d --build --wait
+      # Every acknowledged message must be stored once, counted once and delivered.
+      - name: Kill the history consumer mid-run
+        run: ./load-testing/ledger-run.sh v2 kill-history 500 10
+      - name: Kill Redis mid-run
+        run: ./load-testing/ledger-run.sh v2 kill-redis 500 10
+      - if: failure()
+        run: docker compose logs --tail 100
+
+  # Moves v1's messages to v2 while v1 takes new ones, and crashes each part of the move.
+  migration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - run: mvn -q -B -f load-testing/custom-client package
+      - run: ./load-testing/migration-run.sh
+
+  # Three Kafka brokers and three Cassandra nodes: losing one of either must lose nothing.
+  cluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: ./load-testing/chaos.sh 1 500 10 kill-kafka kill-cassandra
+      - if: failure()
+        run: docker compose -f compose.yml -f compose.cluster.yml logs --tail 60
+
+  # Applies the AWS Terraform to an emulator, sends messages through the load balancer while two servers
+  # are killed, and destroys it all.
+  infra:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker run --rm -v "$PWD/infra:/infra" hashicorp/terraform:1.17 -chdir=/infra fmt -check
+      - run: docker compose build
+      - run: docker build -t chatflow-ledger -f load-testing/Dockerfile .
+      - run: ./infra/floci.sh

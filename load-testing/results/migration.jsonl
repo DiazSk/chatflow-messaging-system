@@ -1,0 +1,3 @@
+{"at": "2026-12-26T19:29:00Z", "existing": 100000, "copiedWhenKilled": 9639, "sentDuringMigration": 44038, "messages": 144038, "recordsFromDebezium": 153677, "match": true, "changedRowNoticed": true}
+{"at": "2026-12-26T19:33:32Z", "existing": 100000, "copiedWhenKilled": 26624, "sentDuringMigration": 36470, "messages": 136470, "recordsFromDebezium": 163094, "match": true, "changedRowNoticed": true}
+{"at": "2026-12-26T19:36:14Z", "existing": 100000, "copiedWhenKilled": 20305, "sentDuringMigration": 39753, "messages": 139753, "recordsFromDebezium": 160058, "match": true, "changedRowNoticed": true}

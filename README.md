@@ -1,142 +1,138 @@
-# ChatFlow Messaging System
+# ChatFlow
 
-A real-time chat backend in Java: a WebSocket gateway, a message broker, batched persistence and a cached read path.
+![Java](https://img.shields.io/badge/Java-21-orange)
+![Kafka](https://img.shields.io/badge/Kafka-4.3-231F20)
+![Cassandra](https://img.shields.io/badge/Cassandra-5.0-1287B1)
+[![CI](https://github.com/DiazSk/chatflow-messaging-system/actions/workflows/ci.yml/badge.svg)](https://github.com/DiazSk/chatflow-messaging-system/actions/workflows/ci.yml)
 
-**Status:** v1 (RabbitMQ and MySQL) works, but it can lose messages it told clients were saved. This repo measures that loss, and v2 is being built to remove it. v1 stays available at the tag `v1-rabbitmq-mysql`.
+A real-time chat backend in Java that does not lose a message it said was saved. Built on Kafka, Cassandra and Redis, and tested by killing each part of it while messages flow.
 
-| What was broken | Messages acknowledged | Of those, never stored |
-|---|---:|---:|
-| Nothing | 240,000 | 0 |
-| Processor killed under heavy load (3 runs) | 240,000 each | 463 to 13,900 |
-| RabbitMQ killed (3 runs) | about 19,000 each | 7 to 18 |
-| Processor down for 75 seconds (1 run) | 40,000 | 16,833 |
+My first version, on RabbitMQ and MySQL, told clients "saved" too early. I wrote a test that shows it, rebuilt the system around that one promise, and moved the old data over without stopping the old version.
 
-Measured on a laptop with Docker. [How the test works](#testing-for-message-loss), and [why v1 loses them](ARCHITECTURE.md#known-problems).
+## Results
 
-## Where this came from
+| | v1: RabbitMQ, MySQL | v2: Kafka, Cassandra, Redis |
+|---|---|---|
+| Confirmed messages lost when the service that stores them is killed under heavy load | **463 to 13,900** of 240,000, at 20,000/s | **0** of 100,000, at 10,000/s |
+| Lost in 109 failure tests on three copies of Kafka and Cassandra | not built for it | **0** of 1,050,990 |
+| Stored per second at 20,000/s sent, on one laptop | **18,408** | 11,042 |
+| Half of messages confirmed within, at 20,000/s | 710 ms | **4.5 ms** |
+| Memory in use | **0.9 GB** | 2.2 GB, or 4.9 GB with three copies |
 
-I built v1 across the individual assignments of a distributed systems course (CS6650, Northeastern). For the final group assignment I proposed replacing RabbitMQ and MySQL with Kafka, Cassandra and Redis Pub/Sub. The group chose a different design. v2 is the one I proposed, and none of the group's code is in this repo.
+- **Safety has a price:** v2 stores fewer messages per second and needs more memory. Messages it cannot store yet wait in Kafka.
+- **Moving the data:** 420,261 messages went from MySQL to Cassandra through Debezium while v1 kept running, and matched by count and checksum, although I crashed Debezium, Kafka and the storing service on the way.
+- **The tests found real bugs**, such as live messages arriving 18 seconds late after a Redis crash. [Five of them, with causes and fixes](ARCHITECTURE.md#three-nodes).
 
-![Java](https://img.shields.io/badge/Java-11+-orange)
-![MySQL](https://img.shields.io/badge/MySQL-8.x-blue)
-![RabbitMQ](https://img.shields.io/badge/RabbitMQ-Message_Broker-FF6600)
-![Redis](https://img.shields.io/badge/Redis-Cache-red)
+[All results, with the failures and limits](docs/results.md).
 
-## Architecture (v1)
+## How it works
 
-![Architecture-Diagram](/assets/images/architecture_diagram.png)
-
-*The 70/30 split and 80% cache hit rate on the diagram were design targets, not measurements.*
-
-**CQRS-inspired architecture** with separate read and write paths, deployed on 7 EC2 instances for the course load tests. The **write path** (green) flows through RabbitMQ → Consumer Pool → WriteBuffer → DB Writers (adaptive 500/2K/5K) → Writer Pool (HikariCP 10) → MySQL via JDBC :3306, with ON DUPLICATE KEY UPDATE to summary tables per batch. The **read path** (blue) flows through MetricsAPI → L1 Cache → Redis L2 (network hop to separate EC2) → StampedeGuard → Reader Pool (HikariCP 20, readOnly) → MySQL via JDBC :3306. On batch commit, the writer issues active **Redis DEL** (red dashed), routed left through the gap between write and read tiers to the Redis instance without crossing any node. Instance breakdown: 2 servers behind ALB, 1 RabbitMQ, 1 Consumer (t3.micro), 1 Redis (t3.micro), 1 MySQL (t3.small), 1 Client (t3.small).
-
-## Modules
-
-| Module                                     | Responsibility                                                                                                                                                                                                                                                                                                                   |
-|--------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| [`gateway-server/`](gateway-server/)       | WebSocket entry point. Validates client messages, multiplexes per-room AMQP channels through `ChannelPool`, publishes to RabbitMQ via `RabbitMQPublisher`, trips a `CircuitBreaker` on broker failure.                                                                                                                           |
-| [`message-processor/`](message-processor/) | RabbitMQ consumer pool → write-behind buffer → batched MySQL writes → WebSocket broadcast. Hosts `MetricsAPI` (REST), `RedisCacheAdapter` (L2), `StampedeGuard` (per-key lock), and `QueryCache` (L1). Adaptive batch sizing (500 / 2K / 5K) based on queue depth. Split HikariCP pools (writer=10, reader=20).                  |
-| [`database/`](database/)                   | Squashed MySQL 8 schema in `01-init-schema.sql` (`messages`, `dead_letter_messages`, `user_message_summary`, `room_message_summary`) plus `provision-db.sh`, the env-driven IaC provisioner that installs MySQL, loads the schema, and applies production InnoDB tuning (1 GB buffer pool, batch-insert tuning, slow-query log). |
-| [`deployment/`](deployment/)               | EC2 deployment automation: `build-and-deploy.sh` (build + scp), `run-message-processor.sh` (start with profile flags), and `EC2-DEPLOYMENT-GUIDE.md` (operator runbook).                                                                                                                   |
-| [`load-testing/`](load-testing/)           | JMeter plans (`S1-baseline.jmx`, `S2-stress.jmx`, `E1-endurance.jmx`) plus a Maven Java client (`ClientMain`, `MessageGenerator`, `MetricsAPIClient`) for custom write-only load. Runner scripts wrap JMeter invocation and result download.                                                                                     |
-| [`monitoring/`](monitoring/)               | `system-monitor.sh`: polls processor metrics and MySQL status. |
-
-## Prerequisites
-
-- **Docker**, or to run the services by hand:
-- **Java 11+**
-- **Maven 3.6+**
-- **MySQL 8.x** with InnoDB
-- **RabbitMQ 3.x / 4.x**
-- **Redis 7.x** (optional — fail-open if absent)
-- **Apache JMeter 5.6.3** (only for load testing)
-
-## Build
-
-Each module is a standalone Maven project. The shade plugin produces a self-contained jar.
-
-```bash
-mvn -f gateway-server/pom.xml clean package
-mvn -f message-processor/pom.xml clean package
-mvn -f load-testing/custom-client/pom.xml clean package
+```
+clients ⇄ gateway ×2 ──▶ Kafka ──┬─▶ history   ──▶ Cassandra ──▶ api
+              ▲                  ├─▶ analytics ──▶ Redis     ──▶ api
+              │                  └─▶ fanout    ──▶ Redis Pub/Sub ─┐
+              └───────────────────────────────────────────────────┘
+v1's MySQL ──▶ Debezium ──▶ Kafka ──▶ migrate ──▶ Cassandra
 ```
 
-Or use the deployment helper:
+- **Saving:** the gateway replies "success" only once Kafka has the message. `history` marks a message as done only once Cassandra has it on disk. Storing a message twice changes nothing, because its key comes from the message.
+- **Live delivery:** every message goes to both gateways, so people in one room can be on different servers. After any interruption, clients are told to fetch what they missed.
+- **Counting:** Redis changes a counter and the position in Kafka it stands for in one step, so a message delivered twice is counted once.
+
+[ARCHITECTURE.md](ARCHITECTURE.md) explains what happens when each part fails. Two decisions, with what they cost: [why Kafka over Redis Streams](docs/decisions/kafka-over-redis-streams.md) and [why Cassandra over Postgres](docs/decisions/cassandra-over-postgres.md).
+
+**Known limits:** there is no login. Redis has one copy, so live delivery pauses while it is down. A client that retries after an error can create a second copy of its message, marked with the same `clientMessageId`. The default setup below runs one copy of everything, so a dead disk loses data.
+
+## Run it
+
+Needs only Docker:
 
 ```bash
-bash deployment/build-and-deploy.sh
+docker compose up -d --build --wait
 ```
 
-## Run
+Connect to one room on both gateways, `ws://localhost:8080/chat/room1` and `ws://localhost:8084/chat/room1`, and send:
 
-The whole v1 stack, with only Docker installed:
+```json
+{"userId": "42", "username": "alice", "message": "hi", "timestamp": "2026-01-02T03:04:05Z", "messageType": "TEXT", "clientMessageId": "optional"}
+```
+
+The sender gets a "success" reply, and both connections get the message. Then read it back:
+
+```bash
+curl "http://localhost:9091/rooms/1/messages?limit=10"
+```
+
+```bash
+curl "http://localhost:9091/stats/top?by=rooms"
+```
+
+### Three nodes
+
+Three Kafka brokers and three Cassandra nodes. Needs about 6 GB of memory for Docker, and an empty start:
+
+```bash
+docker compose down -v
+export COMPOSE_FILE=compose.yml:compose.cluster.yml
+docker compose up -d --build --wait
+```
+
+### AWS
+
+[`infra/`](infra/) has the Terraform for AWS: three Kafka and three Cassandra servers across three zones, the services on ECS Fargate, ElastiCache, and a load balancer. A test applies it to [Floci](https://github.com/floci-io/floci), an AWS emulator, sends messages through the load balancer and kills a Kafka and a Cassandra server on the way. [None were lost](docs/results.md#the-aws-setup-on-an-emulator). **It has not run on real AWS yet.** [How to use it](infra/README.md).
+
+### v1, and moving from it
 
 ```bash
 docker compose -f compose.v1.yml up -d --build --wait
 ```
 
-The gateway listens on `ws://localhost:18080/chat/room{1-20}` and the metrics API on `http://localhost:19091/api/all`. Memory limits add up to about 1.5 GB. For EC2, see [the deployment guide](deployment/EC2-DEPLOYMENT-GUIDE.md).
-
-The processor accepts four optimization profiles:
-
-| Profile | Flags                   | What's active                            |
-|---------|-------------------------|------------------------------------------|
-| B0      | none                    | Baseline — direct MySQL, no caching      |
-| O1      | `-Dredis.host=…`        | L1 + L2 caching with active invalidation |
-| O2      | `-Dsummary.tables=true` | Pre-aggregated summary tables            |
-| O12     | both                    | Combined                                 |
-
-## Testing for message loss
+v1's gateway listens on `ws://localhost:18080/chat/room{1-20}`. With it running, start the copy, then compare the two databases:
 
 ```bash
-mvn -f load-testing/custom-client/pom.xml package
-./load-testing/ledger-run.sh kill-processor 20000 12   # fault, messages per second, seconds
+docker compose -f compose.yml -f compose.migrate.yml up -d --build --wait
+docker compose -f compose.yml -f compose.migrate.yml run --rm check
 ```
 
-The client numbers every message and records which ones the gateway acknowledged. The script breaks something halfway through, waits for the pipeline to settle, and compares that list with MySQL. Results are appended to [`load-testing/results/v1-ledger.jsonl`](load-testing/results/v1-ledger.jsonl).
+When the check says `OK`, send people to v2's gateways, stop v1's gateway once its last messages are stored, and run the check once more. Then stop `debezium` and `migrate`. All of this together needs about 5.5 GB of memory for Docker.
 
-## Course load tests (EC2, April 2026)
+## Testing
 
-| Test | Messages | Gateway accepted | Reached MySQL |
-|---|---|---|---|
-| 500K | 500,000 | 19,687 msg/s | 100% |
-| 1M | 1,000,000 | 21,091 msg/s | 99.98%, at roughly 2,600 msg/s |
-| 5 × 500K | 2,500,000 | 20,521 msg/s | 100% |
+Needs Java 21, Maven 3.9 and a running Docker. The tests start a real Kafka, Cassandra, Redis and MySQL, and cover replays, failed writes, outages, two consumers fighting over the same messages, clients that stop reading and a 120,000-message backlog:
 
-The gateway accepts bursts much faster than MySQL stores them; the difference waits in the processor's memory. In the 1M run up to 586,516 messages were still waiting 30 seconds after sending ended.
-
-**Correction:** this README used to claim 11,021 requests/s under a 70/30 read/write mix, and zero message loss. In that JMeter run 56.93% of requests failed, leaving about 4,750 successful requests/s, and all of them were reads. [ARCHITECTURE.md](ARCHITECTURE.md#performance-characteristics) has the full table with error rates.
-
-With 1M rows stored, fetching a room's recent messages took 13 ms and a user's history 2 ms.
-
-## Resilience
-
-| Pattern                | Where                                | Behavior                                               |
-|------------------------|--------------------------------------|--------------------------------------------------------|
-| Circuit breaker        | `CircuitBreaker.java` (both modules) | 5 failures → OPEN, 15 s reset, soft-evict pool on trip |
-| Dead-letter queue      | `dead_letter_messages` table         | Failed writes kept with original JSON; nothing replays them yet  |
-| Idempotent writes      | UUID PK + `INSERT IGNORE`            | A message delivered twice is stored once               |
-| Stampede guard         | `StampedeGuard.java`                 | Per-key `ReentrantLock` → at most 1 DB query per miss  |
-| Split connection pools | HikariCP writer (10) / reader (20)   | Read path unaffected by write-side failures            |
-| Fail-open Redis        | `RedisCacheAdapter.java`             | Redis down → fall through to MySQL                     |
-| Active invalidation    | Redis `DEL` on batch commit          | Prevents stale-read window after write                 |
-
-## Repository Layout
-
-```plaintext
-chatflow-messaging-system/
-├── gateway-server/        WebSocket entry, RabbitMQ publisher
-├── message-processor/     consumer pool, write-behind, broadcast, metrics API
-├── database/              schema + provisioner
-├── deployment/            EC2 build/deploy/run automation + runbook
-├── load-testing/          loss tests, JMeter plans, Java client
-├── monitoring/            live-poll script
-├── compose.v1.yml         v1 stack for local runs
-├── ARCHITECTURE.md        deeper component & data-flow doc
-└── LICENSE
+```bash
+mvn verify
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for component-level deep dives.
+The loss test numbers every message and records which ones were confirmed. Halfway through it breaks something, then compares that list with the database, the counters and what a second client received:
+
+```bash
+mvn -f load-testing/custom-client package
+./load-testing/ledger-run.sh v2 kill-history 2000 10      # version, fault, messages per second, seconds
+./load-testing/ledger-run.sh v1 kill-processor 20000 12
+```
+
+These need only Docker, except for the migration test, which needs the client built above. With `DOCKER_HOST=ssh://user@host`, `chaos.sh` and `benchmark.sh` run on another machine:
+
+```bash
+./load-testing/chaos.sh           # breaks each part of the three-node stack, 3 times each
+./load-testing/benchmark.sh       # speed of v1, v2 and v2 with three nodes; removes a running stack and its data first
+./load-testing/migration-run.sh   # crashes each part of the move from v1 to v2
+```
+
+## Modules
+
+| Module | What it does |
+|---|---|
+| [`gateway-server/`](gateway-server/) | WebSocket entry point: checks messages, saves them to Kafka, replies, delivers live messages |
+| [`message-processor/`](message-processor/) | One program, with the service chosen by `ROLE`: `history`, `fanout`, `analytics`, `api`, and `migrate` and `check` for the move from v1 |
+| [`chat-common/`](chat-common/) | The message format, topics and channels they share |
+| [`load-testing/`](load-testing/) | The loss tests, their client and all raw results |
+| [`infra/`](infra/) | Terraform for AWS, and its test |
+
+## Where this came from
+
+I built v1 across the individual assignments of a distributed systems course (CS6650, Northeastern). For the final group assignment I proposed replacing RabbitMQ and MySQL with Kafka, Cassandra and Redis Pub/Sub. The group chose a different design. v2 is the one I proposed, and none of the group's code is in this repo. v1 is kept at the tag `v1-rabbitmq-mysql`, with [its design and known problems](docs/v1-architecture.md).
 
 ## License
 
