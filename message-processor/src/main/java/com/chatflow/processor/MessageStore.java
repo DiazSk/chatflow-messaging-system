@@ -68,6 +68,8 @@ public final class MessageStore implements AutoCloseable {
         session = CqlSession.builder().addContactPoints(contactPoints).withLocalDatacenter(datacenter)
                 .withConfigLoader(config).build();
         createTables(replicas);
+        // Another service may have created them a moment ago. Waits (up to 10 s) until every node has them.
+        session.checkSchemaAgreement();
         byRoom = session.prepare("INSERT INTO chat.messages_by_room (room_id, day, created_at, message_id, "
                 + "client_message_id, user_id, username, message, message_type, sent_at) VALUES (?,?,?,?,?,?,?,?,?,?)");
         byUser = session.prepare("INSERT INTO chat.messages_by_user (user_id, month, created_at, message_id, "

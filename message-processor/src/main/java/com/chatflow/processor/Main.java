@@ -29,6 +29,12 @@ public class Main {
     private static final String HISTORY = "history";
 
     public static void main(String[] args) throws Exception {
+        // Without this, a failed start leaves the process running and useless: the libraries' own threads keep
+        // it alive, so Docker never restarts it.
+        Thread.currentThread().setUncaughtExceptionHandler((thread, e) -> {
+            e.printStackTrace();
+            Runtime.getRuntime().halt(1);
+        });
         // Java remembers for 10 s that a name was not found. A crashed service's name can vanish until it is
         // back, so one lookup in between kept live messages waiting long after Redis had returned.
         Security.setProperty("networkaddress.cache.negative.ttl", "1");
