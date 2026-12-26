@@ -29,10 +29,12 @@ public final class EventConsumer implements Runnable, AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(EventConsumer.class);
     private static final long FIRST_RETRY_MS = 500;
     private static final long MAX_RETRY_MS = 2_000; // everyone's live messages wait this out too
+    static final Duration COMMIT_WITHIN = Duration.ofSeconds(5); // default 60 s, with nothing handled meanwhile
 
     private final Consumer<List<ChatEvent>> handler;
     private final Consumer<ConsumerRecord<byte[], byte[]>> unreadable;
-    private final KafkaConsumer<byte[], byte[]> consumer;
+    private final org.apache.kafka.clients.consumer.Consumer<byte[], byte[]> consumer;
+    private boolean commitFailed;
 
     /**
      * @param handler    returns only when all given events are done; may be given the same event twice
@@ -40,15 +42,20 @@ public final class EventConsumer implements Runnable, AutoCloseable {
      */
     public EventConsumer(String bootstrapServers, String groupId, Consumer<List<ChatEvent>> handler,
                          Consumer<ConsumerRecord<byte[], byte[]>> unreadable) {
-        this.handler = handler;
-        this.unreadable = unreadable;
-        consumer = new KafkaConsumer<>(KafkaClients.config(bootstrapServers, Map.of(
+        this(new KafkaConsumer<>(KafkaClients.config(bootstrapServers, Map.of(
                 "group.id", groupId,
                 "enable.auto.commit", false,
                 "auto.offset.reset", "earliest",
                 // How long a crashed consumer's partitions wait before another one gets them (default 45 s).
                 "session.timeout.ms", 10_000,
-                "max.poll.records", 500)), new ByteArrayDeserializer(), new ByteArrayDeserializer());
+                "max.poll.records", 500)), new ByteArrayDeserializer(), new ByteArrayDeserializer()), handler, unreadable);
+    }
+
+    EventConsumer(org.apache.kafka.clients.consumer.Consumer<byte[], byte[]> consumer, Consumer<List<ChatEvent>> handler,
+                  Consumer<ConsumerRecord<byte[], byte[]>> unreadable) {
+        this.consumer = consumer;
+        this.handler = handler;
+        this.unreadable = unreadable;
     }
 
     /** Runs until {@link #close()}. */
@@ -59,7 +66,12 @@ public final class EventConsumer implements Runnable, AutoCloseable {
             consumer.subscribe(List.of(Topics.EVENTS));
             while (true) {
                 ConsumerRecords<byte[], byte[]> records = consumer.poll(Duration.ofSeconds(1));
-                if (records.isEmpty()) continue;
+                if (records.isEmpty()) {
+                    // The next batch would make up for it, but there may not be one for hours. Until then
+                    // the API would believe these events are not stored, and refuse to answer.
+                    if (commitFailed) commit();
+                    continue;
+                }
                 try {
                     process(records);
                     retryMs = FIRST_RETRY_MS;
@@ -103,11 +115,13 @@ public final class EventConsumer implements Runnable, AutoCloseable {
 
     private void commit() {
         try {
-            consumer.commitSync();
+            consumer.commitSync(COMMIT_WITHIN);
+            commitFailed = false;
         } catch (WakeupException e) {
             throw e;
         } catch (KafkaException e) {
             // The events are done. At worst they are handled once more.
+            commitFailed = true;
             LOG.warn("Could not commit offsets: {}", e.toString());
         }
     }

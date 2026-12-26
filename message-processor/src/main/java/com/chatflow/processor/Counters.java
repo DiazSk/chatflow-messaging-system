@@ -3,6 +3,7 @@ package com.chatflow.processor;
 import com.chatflow.common.ChatEvent;
 import com.chatflow.common.KafkaClients;
 import com.chatflow.common.Topics;
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
@@ -52,18 +53,24 @@ public final class Counters implements Runnable, AutoCloseable {
             """;
 
     private final UnifiedJedis redis;
-    private final KafkaConsumer<byte[], byte[]> consumer;
+    private final Consumer<byte[], byte[]> consumer;
     /** Where each partition is believed to be counted up to. Missing means "ask Redis". */
     private final Map<TopicPartition, Long> counted = new HashMap<>();
+    /** Counted, but Kafka has not been told yet. */
+    private final Map<TopicPartition, OffsetAndMetadata> unreported = new HashMap<>();
 
     public Counters(String bootstrapServers, String groupId, UnifiedJedis redis) {
-        this.redis = redis;
-        consumer = new KafkaConsumer<>(KafkaClients.config(bootstrapServers, Map.of(
+        this(new KafkaConsumer<>(KafkaClients.config(bootstrapServers, Map.of(
                 "group.id", groupId,
                 "enable.auto.commit", false,
                 "auto.offset.reset", "earliest",
                 "session.timeout.ms", 10_000,
-                "max.poll.records", 500)), new ByteArrayDeserializer(), new ByteArrayDeserializer());
+                "max.poll.records", 500)), new ByteArrayDeserializer(), new ByteArrayDeserializer()), redis);
+    }
+
+    Counters(Consumer<byte[], byte[]> consumer, UnifiedJedis redis) {
+        this.consumer = consumer;
+        this.redis = redis;
     }
 
     /** Runs until {@link #close()}. */
@@ -74,7 +81,9 @@ public final class Counters implements Runnable, AutoCloseable {
                 @Override public void onPartitionsAssigned(Collection<TopicPartition> partitions) {
                     counted.keySet().removeAll(partitions);
                 }
-                @Override public void onPartitionsRevoked(Collection<TopicPartition> partitions) { }
+                @Override public void onPartitionsRevoked(Collection<TopicPartition> partitions) {
+                    unreported.keySet().removeAll(partitions); // the next owner reports these
+                }
             });
             while (true) {
                 try {
@@ -105,7 +114,6 @@ public final class Counters implements Runnable, AutoCloseable {
     }
 
     private void count(ConsumerRecords<byte[], byte[]> records) {
-        Map<TopicPartition, OffsetAndMetadata> done = new HashMap<>();
         for (TopicPartition partition : records.partitions()) {
             Long from = counted.get(partition);
             if (from == null) continue; // assigned during this poll; followRedis() goes back for these
@@ -113,19 +121,20 @@ public final class Counters implements Runnable, AutoCloseable {
             long next = batch.getLast().offset() + 1;
             if (add(partition, from, next, batch)) {
                 counted.put(partition, next);
-                done.put(partition, new OffsetAndMetadata(next));
+                unreported.put(partition, new OffsetAndMetadata(next));
             } else {
                 LOG.warn("{} was not at {} in Redis, starting again from where it is", partition, from);
                 counted.remove(partition);
             }
         }
-        if (done.isEmpty()) return;
+        if (unreported.isEmpty()) return;
         try {
-            consumer.commitSync(done);
+            consumer.commitSync(unreported, EventConsumer.COMMIT_WITHIN);
+            unreported.clear();
         } catch (WakeupException e) {
             throw e;
         } catch (KafkaException e) {
-            LOG.warn("Could not report progress to Kafka: {}", e.toString());
+            LOG.warn("Could not report progress to Kafka, trying again after the next poll: {}", e.toString());
         }
     }
 
