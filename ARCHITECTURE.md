@@ -262,7 +262,7 @@ One request each, 1,000 rows for Q1. An earlier run in March took 542 ms for Q1;
 
 ## Known problems
 
-`load-testing/ledger-run.sh` sends numbered messages, breaks one component halfway through, and compares the IDs the gateway acknowledged with what MySQL holds.
+`load-testing/ledger-run.sh v1` sends numbered messages, breaks one component halfway through, and compares the IDs the gateway acknowledged with what MySQL holds.
 
 Measured locally on 2026-12-25 ([raw results](load-testing/results/v1-ledger.jsonl)):
 

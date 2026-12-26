@@ -2,25 +2,50 @@
 
 A real-time chat backend in Java: a WebSocket gateway, a message broker, batched persistence and a cached read path.
 
-**Status:** v1 (RabbitMQ and MySQL) works, but it can lose messages it told clients were saved. This repo measures that loss, and v2 is being built to remove it. v1 stays available at the tag `v1-rabbitmq-mysql`.
+**Status:** v1 (RabbitMQ and MySQL) could lose messages it told clients were saved. v2 replaces its write path with Kafka and Cassandra, and the same tests now find no loss. Live delivery to other clients and the read API are not in v2 yet; the working v1 is at the tag `v1-rabbitmq-mysql`.
 
-| What was broken | Messages acknowledged | Of those, never stored |
+## Does a confirmed message survive a failure?
+
+Messages a client was told were saved, but that never reached the database:
+
+| What was broken | v1 lost | v2 lost |
 |---|---:|---:|
-| Nothing | 240,000 | 0 |
-| Processor killed under heavy load (3 runs) | 240,000 each | 463 to 13,900 |
-| RabbitMQ killed (3 runs) | about 19,000 each | 7 to 18 |
-| Processor down for 75 seconds (1 run) | 40,000 | 16,833 |
+| Nothing | 0 of 240,000 | 0 of 100,000 |
+| Consumer killed, heavy load | 463 to 13,900 of 240,000 (3 runs) | 0 of 100,000 (1 run) |
+| Consumer killed, 2,000 messages/s | 0 to 286 of 40,000 (3 runs, slowed MySQL) | 0 of 20,000 (3 runs) |
+| Consumer down for 75 seconds | 16,833 of 40,000 | 0 of 40,000 |
+| Message broker killed | 7 to 18 of about 19,000 (3 runs) | 0 of about 11,800 (3 runs) |
+| Message broker down for 75 seconds | not tested | 0 of 11,802 |
+| Database killed | not tested | 0 of 20,000 (3 runs) |
+| Gateway killed | not tested | 0 of about 17,800 (3 runs) |
 
-Measured on a laptop with Docker. [How the test works](#testing-for-message-loss), and [why v1 loses them](ARCHITECTURE.md#known-problems).
+"Heavy load" is 20,000 messages/s for v1 and 10,000 for v2. The consumer is v1's processor and v2's history service; the broker is RabbitMQ in v1 and Kafka in v2. v2 stored nothing twice. Measured on a laptop with Docker ([raw results](load-testing/results/)). This tests safety, not speed: a fair speed comparison comes later.
+
+[How the test works](#testing-for-message-loss), and [why v1 loses messages](ARCHITECTURE.md#known-problems).
 
 ## Where this came from
 
 I built v1 across the individual assignments of a distributed systems course (CS6650, Northeastern). For the final group assignment I proposed replacing RabbitMQ and MySQL with Kafka, Cassandra and Redis Pub/Sub. The group chose a different design. v2 is the one I proposed, and none of the group's code is in this repo.
 
-![Java](https://img.shields.io/badge/Java-11+-orange)
-![MySQL](https://img.shields.io/badge/MySQL-8.x-blue)
-![RabbitMQ](https://img.shields.io/badge/RabbitMQ-Message_Broker-FF6600)
-![Redis](https://img.shields.io/badge/Redis-Cache-red)
+![Java](https://img.shields.io/badge/Java-21-orange)
+![Kafka](https://img.shields.io/badge/Kafka-4.3-231F20)
+![Cassandra](https://img.shields.io/badge/Cassandra-5.0-1287B1)
+[![CI](https://github.com/DiazSk/chatflow-messaging-system/actions/workflows/ci.yml/badge.svg)](https://github.com/DiazSk/chatflow-messaging-system/actions/workflows/ci.yml)
+
+## How v2 saves a message
+
+```
+client ──▶ gateway ──▶ Kafka ──▶ history consumer ──▶ Cassandra
+   ◀── "success" ◀──────┘             └── marks the batch done only after it is stored
+```
+
+1. The gateway replies "success" only after Kafka confirms it has the message. If Kafka is unreachable or does not confirm within 12 seconds, the client gets an error and can retry. With the single Kafka here, about 8,100 of 20,000 messages were refused this way while it restarted.
+2. The history consumer writes each batch to Cassandra, then marks it done in Kafka. If it crashes in between, the batch is written again.
+3. Writing a message twice changes nothing, because its database key comes from the message itself.
+4. If Cassandra is down, the consumer keeps retrying and the messages wait in Kafka, for up to 7 days.
+5. Cassandra confirms a write only once its commit log is on disk. With its default setting, killing it lost 58 of 24,000 confirmed messages.
+
+**What this does not cover:** the local setup runs one copy of Kafka and Cassandra, so a dead disk or a power cut can still lose data. A client that retries after an error can create a second copy; both carry its `clientMessageId`, so readers can spot them.
 
 ## Architecture (v1)
 
@@ -31,6 +56,14 @@ I built v1 across the individual assignments of a distributed systems course (CS
 **CQRS-inspired architecture** with separate read and write paths, deployed on 7 EC2 instances for the course load tests. The **write path** (green) flows through RabbitMQ → Consumer Pool → WriteBuffer → DB Writers (adaptive 500/2K/5K) → Writer Pool (HikariCP 10) → MySQL via JDBC :3306, with ON DUPLICATE KEY UPDATE to summary tables per batch. The **read path** (blue) flows through MetricsAPI → L1 Cache → Redis L2 (network hop to separate EC2) → StampedeGuard → Reader Pool (HikariCP 20, readOnly) → MySQL via JDBC :3306. On batch commit, the writer issues active **Redis DEL** (red dashed), routed left through the gap between write and read tiers to the Redis instance without crossing any node. Instance breakdown: 2 servers behind ALB, 1 RabbitMQ, 1 Consumer (t3.micro), 1 Redis (t3.micro), 1 MySQL (t3.small), 1 Client (t3.small).
 
 ## Modules
+
+| Module | v2 |
+|---|---|
+| [`chat-common/`](chat-common/) | The message format and Kafka topics shared by both services |
+| [`gateway-server/`](gateway-server/) | WebSocket entry point: validates messages, saves them to Kafka, replies |
+| [`message-processor/`](message-processor/) | `com.chatflow.history`: copies messages from Kafka to Cassandra ([schema](message-processor/src/main/resources/schema.cql)) |
+
+In v1, at the tag:
 
 | Module                                     | Responsibility                                                                                                                                                                                                                                                                                                                   |
 |--------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -43,33 +76,41 @@ I built v1 across the individual assignments of a distributed systems course (CS
 
 ## Prerequisites
 
-- **Docker**, or to run the services by hand:
-- **Java 11+**
-- **Maven 3.6+**
-- **MySQL 8.x** with InnoDB
-- **RabbitMQ 3.x / 4.x**
-- **Redis 7.x** (optional — fail-open if absent)
-- **Apache JMeter 5.6.3** (only for load testing)
+- **Docker** to run it
+- **Java 21** and **Maven 3.9** to build and test it
+- **Apache JMeter 5.6.3**, only for the old v1 load plans
 
 ## Build
 
-Each module is a standalone Maven project. The shade plugin produces a self-contained jar.
-
 ```bash
-mvn -f gateway-server/pom.xml clean package
-mvn -f message-processor/pom.xml clean package
-mvn -f load-testing/custom-client/pom.xml clean package
+mvn verify
 ```
 
-Or use the deployment helper:
-
-```bash
-bash deployment/build-and-deploy.sh
-```
+Needs Java 21 and a running Docker: the tests start a real Kafka and Cassandra. They cover replays, failed writes, a Cassandra outage, unreadable records and a 120,000-message backlog.
 
 ## Run
 
-The whole v1 stack, with only Docker installed:
+With only Docker installed:
+
+```bash
+docker compose up -d --build --wait
+```
+
+Send messages to `ws://localhost:8080/chat/room{1-20}`:
+
+```json
+{"userId": "42", "username": "alice", "message": "hi", "timestamp": "2026-01-02T03:04:05Z", "messageType": "TEXT", "clientMessageId": "optional"}
+```
+
+Then read them back:
+
+```bash
+docker compose exec cassandra cqlsh -e "SELECT created_at, username, message FROM chat.messages_by_room LIMIT 10"
+```
+
+Memory limits add up to about 2 GB.
+
+### v1
 
 ```bash
 docker compose -f compose.v1.yml up -d --build --wait
@@ -77,7 +118,7 @@ docker compose -f compose.v1.yml up -d --build --wait
 
 The gateway listens on `ws://localhost:18080/chat/room{1-20}` and the metrics API on `http://localhost:19091/api/all`. Memory limits add up to about 1.5 GB. For EC2, see [the deployment guide](deployment/EC2-DEPLOYMENT-GUIDE.md).
 
-The processor accepts four optimization profiles:
+The v1 processor accepts four optimization profiles:
 
 | Profile | Flags                   | What's active                            |
 |---------|-------------------------|------------------------------------------|
@@ -89,11 +130,12 @@ The processor accepts four optimization profiles:
 ## Testing for message loss
 
 ```bash
-mvn -f load-testing/custom-client/pom.xml package
-./load-testing/ledger-run.sh kill-processor 20000 12   # fault, messages per second, seconds
+mvn -pl load-testing/custom-client package
+./load-testing/ledger-run.sh v2 kill-history 2000 10      # version, fault, messages per second, seconds
+./load-testing/ledger-run.sh v1 kill-processor 20000 12
 ```
 
-The client numbers every message and records which ones the gateway acknowledged. The script breaks something halfway through, waits for the pipeline to settle, and compares that list with MySQL. Results are appended to [`load-testing/results/v1-ledger.jsonl`](load-testing/results/v1-ledger.jsonl).
+The client numbers every message and records which ones the gateway acknowledged. The script breaks something halfway through, waits for the pipeline to settle, and compares that list with the database. Results are appended to [`load-testing/results/`](load-testing/results/).
 
 ## Course load tests (EC2, April 2026)
 
@@ -109,7 +151,7 @@ The gateway accepts bursts much faster than MySQL stores them; the difference wa
 
 With 1M rows stored, fetching a room's recent messages took 13 ms and a user's history 2 ms.
 
-## Resilience
+## Resilience (v1)
 
 | Pattern                | Where                                | Behavior                                               |
 |------------------------|--------------------------------------|--------------------------------------------------------|
@@ -125,12 +167,14 @@ With 1M rows stored, fetching a room's recent messages took 13 ms and a user's h
 
 ```plaintext
 chatflow-messaging-system/
-├── gateway-server/        WebSocket entry, RabbitMQ publisher
-├── message-processor/     consumer pool, write-behind, broadcast, metrics API
-├── database/              schema + provisioner
-├── deployment/            EC2 build/deploy/run automation + runbook
+├── chat-common/           message format, Kafka topics
+├── gateway-server/        WebSocket entry, Kafka publisher
+├── message-processor/     history consumer, plus v1 classes until phase 2
+├── database/              v1 MySQL schema + provisioner
+├── deployment/            v1 EC2 scripts + runbook
 ├── load-testing/          loss tests, JMeter plans, Java client
 ├── monitoring/            live-poll script
+├── compose.yml            v2 stack for local runs
 ├── compose.v1.yml         v1 stack for local runs
 ├── ARCHITECTURE.md        deeper component & data-flow doc
 └── LICENSE
