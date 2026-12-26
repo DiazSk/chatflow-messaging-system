@@ -2,19 +2,10 @@
 
 How v2 works and why. For the RabbitMQ and MySQL version, see [docs/v1-architecture.md](docs/v1-architecture.md).
 
-```
-             ┌───────────┐  save, then reply   ┌─────────────┐
- clients ◀──▶│ gateways  │────────────────────▶│    Kafka    │  chat.events, 12 partitions, keyed by room
-             └───────────┘                     └──────┬──────┘
-                   ▲                    ┌─────────────┼──────────────┐
-                   │ live messages      ▼             ▼              ▼
-                   │                 fanout       analytics       history
-                   │                    │             │              │
-                   └── Redis Pub/Sub ◀──┘             ▼              ▼
-                                               Redis counters    Cassandra
-                                                      └──────┬───────┘
- clients ◀───────────────── HTTP ─────────────────────────  api
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/images/architecture-dark.svg">
+  <img src="assets/images/architecture.svg" alt="Clients send messages to two gateways, which reply only once Kafka has saved them. Three consumers read Kafka independently: fanout delivers live through Redis Pub/Sub, analytics counts in Redis, history stores in Cassandra. An API serves history and counts over HTTP.">
+</picture>
 
 The three consumers read the same topic independently. One can stop, fall behind or start again from the beginning without the others noticing.
 
