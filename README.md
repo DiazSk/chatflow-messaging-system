@@ -27,17 +27,15 @@ My first version, on RabbitMQ and MySQL, told clients "saved" too early. I wrote
 
 ## How it works
 
-```
-clients ⇄ gateway ×2 ──▶ Kafka ──┬─▶ history   ──▶ Cassandra ──▶ api
-              ▲                  ├─▶ analytics ──▶ Redis     ──▶ api
-              │                  └─▶ fanout    ──▶ Redis Pub/Sub ─┐
-              └───────────────────────────────────────────────────┘
-v1's MySQL ──▶ Debezium ──▶ Kafka ──▶ migrate ──▶ Cassandra
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/images/architecture-dark.svg">
+  <img src="assets/images/architecture.svg" alt="Clients send messages to two gateways, which reply only once Kafka has saved them. Three consumers read Kafka independently: fanout delivers live through Redis Pub/Sub, analytics counts in Redis, history stores in Cassandra. An API serves history and counts over HTTP.">
+</picture>
 
 - **Saving:** the gateway replies "success" only once Kafka has the message. `history` marks a message as done only once Cassandra has it on disk. Storing a message twice changes nothing, because its key comes from the message.
 - **Live delivery:** every message goes to both gateways, so people in one room can be on different servers. After any interruption, clients are told to fetch what they missed.
 - **Counting:** Redis changes a counter and the position in Kafka it stands for in one step, so a message delivered twice is counted once.
+- **Moving from v1:** Debezium streams v1's MySQL changes into Kafka, and `migrate` stores them in Cassandra while v1 keeps running.
 
 [ARCHITECTURE.md](ARCHITECTURE.md) explains what happens when each part fails. Two decisions, with what they cost: [why Kafka over Redis Streams](docs/decisions/kafka-over-redis-streams.md) and [why Cassandra over Postgres](docs/decisions/cassandra-over-postgres.md).
 
