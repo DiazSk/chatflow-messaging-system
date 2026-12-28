@@ -73,6 +73,29 @@ All of it shares one machine, so these numbers compare the versions; they do not
 
 One run each, right after everything had started. Minutes later, without a failure, a quarter was as fast as one. This compares sizes on one laptop and does not predict speed on AWS.
 
+## On real AWS
+
+The [servers-only version](../infra/README.md#without-ecs-and-elasticache) of the Terraform: nine small servers in three zones behind the load balancer, December 2026. A client at home sent 500 messages a second for 20 to 30 seconds, and something broke halfway. Two runs each:
+
+| What was broken | Confirmed messages lost | Confirmed: half within | Slowest confirmation |
+|---|---:|---:|---:|
+| Nothing | 0 of 25,000 | 79 to 88 ms | 0.2 to 0.4 s |
+| One Kafka and one Cassandra killed; systemd restarts them | 0 of 30,000 | 80 to 82 ms | 3.1 to 3.3 s |
+| A gateway and `history` killed; systemd restarts them | 0 of 29,734 | 77 to 79 ms | 0.2 to 0.3 s |
+| One Kafka and one Cassandra server shut down | 0 of 30,000 | 77 to 78 ms | 0.4 to 0.5 s |
+| The same two servers switched off at once | 0 of 30,000 | 78 to 80 ms | 3.0 to 3.1 s |
+
+All 144,734 confirmed messages were stored once, counted once and delivered ([raw results](../load-testing/results/aws.jsonl)). About 72 ms of every confirmation is the trip between my home and AWS, so this is not a speed test. ECS and ElastiCache have still only run on the emulator, because the account allowed neither.
+
+Only the load balancer and SSH answered from outside, and the load balancer only answered the address I had allowed.
+
+**It found two bugs that the tests on one machine had not:**
+
+- **A gateway that crashed came back without its port.** Linux kept the port busy while the old connections closed. The gateway stayed up and called itself healthy, so clients were sent to it for over an hour and a half. It now takes the port back at once, and exits if it cannot.
+- **Two of the load balancer's three addresses led nowhere for some services.** Each only forwarded to servers in its own zone. They now forward to all zones.
+
+**After a power cut, storing can pause for up to about half a minute.** `history` waits for answers from the server that is gone. Messages are still confirmed and wait in Kafka. My first power-cut run looked at the database during that pause and reported 1,756 of 15,000 missing; all of them were there shortly after. The test now waits until nothing is left in Kafka, and that run is not in the table.
+
 ## Moving v1's messages to v2 while v1 runs
 
 [Debezium](https://debezium.io) copies v1's MySQL rows into Kafka, then follows new ones as v1 writes them, and v2 stores them in Cassandra. A separate check reads both databases and compares a count and a checksum for every room and day, and every user and month.

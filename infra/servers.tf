@@ -20,6 +20,7 @@ resource "aws_instance" "kafka" {
   private_ip             = local.kafka_ips[count.index]
   vpc_security_group_ids = [aws_security_group.internal.id]
   iam_instance_profile   = var.instance_profile
+  key_name               = one(aws_key_pair.admin[*].key_name)
   user_data = join("\n", [file("${path.module}/server.sh"), templatefile("${path.module}/kafka.sh.tftpl", {
     id   = count.index + 1
     ips  = local.kafka_ips
@@ -47,6 +48,7 @@ resource "aws_instance" "cassandra" {
   private_ip             = local.cassandra_ips[count.index]
   vpc_security_group_ids = [aws_security_group.internal.id]
   iam_instance_profile   = var.instance_profile
+  key_name               = one(aws_key_pair.admin[*].key_name)
   user_data = join("\n", [file("${path.module}/server.sh"), templatefile("${path.module}/cassandra.sh.tftpl", {
     index = count.index
     ips   = local.cassandra_ips

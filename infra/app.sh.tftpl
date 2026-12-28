@@ -1,0 +1,36 @@
+#!/bin/bash
+# First boot of a server that runs ChatFlow's own services. They start as soon as gateway.jar and
+# processor.jar are copied to /opt/app, and again after a crash or reboot.
+set -euxo pipefail
+dnf install -y -q shadow-utils java-21-amazon-corretto-headless
+useradd --system --home-dir /opt/app app
+mkdir -p /opt/app
+
+cat > /etc/app.env <<'CONF'
+%{ for name, value in environment ~}
+${name}=${value}
+%{ endfor ~}
+JAVA_TOOL_OPTIONS="-Xmx768m -Djava.net.preferIPv4Stack=true"
+CONF
+
+cat > /etc/systemd/system/chatflow@.service <<'UNIT'
+[Unit]
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+[Service]
+User=app
+EnvironmentFile=/etc/app.env
+Environment=ROLE=%i
+ExecStart=/usr/bin/java -jar /opt/app/%i.jar
+Restart=always
+RestartSec=2
+LimitNOFILE=100000
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+%{ for role in roles ~}
+%{ if role != "gateway" }ln -s processor.jar /opt/app/${role}.jar
+%{ endif }systemctl enable --now chatflow@${role}
+%{ endfor ~}

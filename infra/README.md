@@ -9,7 +9,7 @@ Terraform for the three-node setup:
 | Redis | ElastiCache, one small node |
 | Way in | A network load balancer: port 8080 for chat, 9091 for the read API |
 
-**Tested on an emulator only.** It has not run on real AWS yet.
+**What has been tested where:** the full setup only on an emulator. On real AWS, a [version on plain servers](#without-ecs-and-elasticache) that has the same network, load balancer, Kafka and Cassandra, but no ECS or ElastiCache.
 
 ## Test it without an AWS account
 
@@ -28,6 +28,8 @@ What this does not show:
 - **Speed on AWS.** All "servers" share one machine.
 - **The firewall rules.** Floci accepts the security groups but does not enforce them here.
 - **Restarts.** On real servers systemd restarts Kafka and Cassandra. Floci's servers have no systemd.
+
+The test on real AWS covers the last two.
 
 ## Run it on AWS
 
@@ -56,6 +58,26 @@ terraform destroy
 - **No SSH:** to get onto a server, set `instance_profile` to one that allows Session Manager.
 - **Changing a server's settings:** the setup scripts run only on first boot, so change a running server by hand, or replace one at a time with `terraform apply -replace`. A replaced server starts empty, and a replaced Cassandra node must first be [removed from the cluster](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/topo_changes.html).
 - **State is a local file.** Move it to S3 before more than one person uses this.
+
+## Without ECS and ElastiCache
+
+Some accounts, such as the AWS Academy lab I used, allow neither. `servers_only` runs ChatFlow's services on two plain servers and Redis on a third. Nine servers and a load balancer cost roughly $0.50 an hour. It needs Java 21, Python 3, the AWS CLI and an SSH key:
+
+```bash
+mvn -DskipTests package
+export TF_VAR_servers_only=true TF_VAR_ssh_public_key="$(cat ~/.ssh/id_ed25519.pub)" SSH_KEY=~/.ssh/id_ed25519
+export TF_VAR_allowed_cidrs='["203.0.113.7/32"]'   # your address
+export TF_VAR_cassandra='{instance_type="t3.medium",heap="1536M"}'   # if larger servers are not allowed
+terraform -chdir=infra init && terraform -chdir=infra apply
+./infra/aws-test.sh install
+./infra/aws-test.sh firewall
+./infra/aws-test.sh run cut-power
+terraform -chdir=infra destroy
+```
+
+`./infra/aws-test.sh` alone lists the other failures it can cause. [Results](../docs/results.md#on-real-aws).
+
+If one of the two service servers is lost, nothing moves its services to the other. ECS would do that.
 
 ## Why it is built this way
 

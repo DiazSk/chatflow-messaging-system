@@ -44,6 +44,18 @@ variable "execution_role_arn" {
   default     = ""
 }
 
+variable "servers_only" {
+  description = "Run ChatFlow's services and Redis on plain servers too, for accounts without ECS and ElastiCache."
+  type        = bool
+  default     = false
+}
+
+variable "ssh_public_key" {
+  description = "With servers_only: the key that may log in from allowed_cidrs, to copy the jars there."
+  type        = string
+  default     = ""
+}
+
 variable "instance_profile" {
   description = "Instance profile for the servers, for example one that allows Session Manager. They have no SSH access."
   type        = string

@@ -19,7 +19,7 @@ The three consumers read the same topic independently. One can stop, fall behind
 
 Not covered:
 
-- `compose.yml` runs one copy of Kafka, Cassandra and Redis. A dead disk or a power cut can lose data. `compose.cluster.yml` runs three of Kafka and Cassandra, but on one machine. The [Terraform for AWS](infra/README.md) puts each on its own server, and has only run on an emulator.
+- `compose.yml` runs one copy of Kafka, Cassandra and Redis. A dead disk or a power cut can lose data. `compose.cluster.yml` runs three of Kafka and Cassandra, but on one machine. The [Terraform for AWS](infra/README.md) puts each on its own server. On real AWS [that part has been tested](docs/results.md#on-real-aws); ECS and ElastiCache have only run on an emulator.
 - A client that retries after an error can create a second copy of its message. Both carry its `clientMessageId`, so readers can spot them.
 - There is no login. Anyone who can reach the gateway can post as any user.
 

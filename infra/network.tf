@@ -99,6 +99,15 @@ resource "aws_security_group" "internal" {
       security_groups = [aws_security_group.load_balancer.id]
     }
   }
+  dynamic "ingress" {
+    for_each = var.servers_only ? [22] : []
+    content {
+      from_port   = ingress.value
+      to_port     = ingress.value
+      protocol    = "tcp"
+      cidr_blocks = var.allowed_cidrs
+    }
+  }
   egress {
     from_port   = 0
     to_port     = 0

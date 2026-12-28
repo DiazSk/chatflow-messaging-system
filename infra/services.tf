@@ -9,21 +9,32 @@ locals {
     api       = { image = "chatflow-processor", copies = 1, port = 9091, health_port = 9091 }
   }
   public_services = { for name, s in local.services : name => s if s.port != null }
+  on_ecs          = { for name, s in local.services : name => s if !var.servers_only } # else see servers_only.tf
+
+  redis_host = var.servers_only ? aws_instance.redis[0].private_ip : aws_elasticache_cluster.redis[0].cache_nodes[0].address
+  environment = {
+    KAFKA_BOOTSTRAP    = join(",", [for ip in local.kafka_ips : "${ip}:9092"])
+    KAFKA_REPLICAS     = "3"
+    CASSANDRA_HOST     = join(",", local.cassandra_ips)
+    CASSANDRA_REPLICAS = "3"
+    REDIS_HOST         = local.redis_host
+  }
 }
 
 resource "aws_ecr_repository" "app" {
-  for_each     = toset(["chatflow-gateway", "chatflow-processor"])
+  for_each     = toset(var.servers_only ? [] : ["chatflow-gateway", "chatflow-processor"])
   name         = each.key
   force_delete = true
 }
 
 resource "aws_cloudwatch_log_group" "app" {
+  count             = var.servers_only ? 0 : 1
   name              = "/chatflow"
   retention_in_days = 7
 }
 
 resource "aws_iam_role" "execution" {
-  count = var.execution_role_arn == "" ? 1 : 0
+  count = var.execution_role_arn == "" && !var.servers_only ? 1 : 0
   name  = "chatflow-execution"
   assume_role_policy = jsonencode({
     Version   = "2012-10-17"
@@ -38,6 +49,7 @@ resource "aws_iam_role_policy_attachment" "execution" {
 }
 
 resource "aws_elasticache_subnet_group" "redis" {
+  count      = var.servers_only ? 0 : 1
   name       = "chatflow"
   subnet_ids = aws_subnet.services[*].id
 }
@@ -45,19 +57,23 @@ resource "aws_elasticache_subnet_group" "redis" {
 # One node: live delivery pauses without it, and clients then catch up from Cassandra. The counters are
 # lost with it and rebuilt from the seven days that Kafka keeps.
 resource "aws_elasticache_cluster" "redis" {
+  count              = var.servers_only ? 0 : 1
   cluster_id         = "chatflow"
   engine             = "redis"
   engine_version     = "7.1"
   node_type          = "cache.t3.micro"
   num_cache_nodes    = 1
-  subnet_group_name  = aws_elasticache_subnet_group.redis.name
+  subnet_group_name  = aws_elasticache_subnet_group.redis[0].name
   security_group_ids = [aws_security_group.internal.id]
 }
 
-resource "aws_ecs_cluster" "main" { name = "chatflow" }
+resource "aws_ecs_cluster" "main" {
+  count = var.servers_only ? 0 : 1
+  name  = "chatflow"
+}
 
 resource "aws_ecs_task_definition" "app" {
-  for_each                 = local.services
+  for_each                 = local.on_ecs
   family                   = "chatflow-${each.key}"
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
@@ -72,19 +88,14 @@ resource "aws_ecs_task_definition" "app" {
     image        = "${aws_ecr_repository.app[each.value.image].repository_url}:${var.image_tag}"
     essential    = true
     portMappings = [for port in distinct(compact([each.value.port, each.value.health_port])) : { containerPort = tonumber(port) }]
-    environment = [for name, value in {
-      ROLE               = each.key # the gateway ignores it
-      KAFKA_BOOTSTRAP    = join(",", [for ip in local.kafka_ips : "${ip}:9092"])
-      KAFKA_REPLICAS     = "3"
-      CASSANDRA_HOST     = join(",", local.cassandra_ips)
-      CASSANDRA_REPLICAS = "3"
-      REDIS_HOST         = aws_elasticache_cluster.redis.cache_nodes[0].address
-      JAVA_TOOL_OPTIONS  = "-XX:MaxRAMPercentage=50 -Djava.net.preferIPv4Stack=true"
-    } : { name = name, value = value }]
+    environment = [for name, value in merge(local.environment, {
+      ROLE              = each.key # the gateway ignores it
+      JAVA_TOOL_OPTIONS = "-XX:MaxRAMPercentage=50 -Djava.net.preferIPv4Stack=true"
+    }) : { name = name, value = value }]
     logConfiguration = {
       logDriver = "awslogs"
       options = {
-        awslogs-group         = aws_cloudwatch_log_group.app.name
+        awslogs-group         = aws_cloudwatch_log_group.app[0].name
         awslogs-region        = var.region
         awslogs-stream-prefix = "ecs"
       }
@@ -94,9 +105,9 @@ resource "aws_ecs_task_definition" "app" {
 
 # A service that starts before Kafka and Cassandra are up exits, and ECS starts it again.
 resource "aws_ecs_service" "app" {
-  for_each                          = local.services
+  for_each                          = local.on_ecs
   name                              = each.key
-  cluster                           = aws_ecs_cluster.main.id
+  cluster                           = aws_ecs_cluster.main[0].id
   task_definition                   = aws_ecs_task_definition.app[each.key].arn
   desired_count                     = each.value.copies
   launch_type                       = "FARGATE"
@@ -126,6 +137,9 @@ resource "aws_lb" "main" {
   load_balancer_type = "network"
   subnets            = aws_subnet.services[*].id
   security_groups    = [aws_security_group.load_balancer.id]
+
+  # Without this, each zone's address only reaches servers in its own zone, and not every zone runs every service.
+  enable_cross_zone_load_balancing = true
 }
 
 resource "aws_lb_target_group" "app" {

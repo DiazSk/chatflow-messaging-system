@@ -77,7 +77,7 @@ docker compose up -d --build --wait
 
 ### AWS
 
-[`infra/`](infra/) has the Terraform for AWS: three Kafka and three Cassandra servers across three zones, the services on ECS Fargate, ElastiCache, and a load balancer. A test applies it to [Floci](https://github.com/floci-io/floci), an AWS emulator, sends messages through the load balancer and kills a Kafka and a Cassandra server on the way. [None were lost](docs/results.md#the-aws-setup-on-an-emulator). **It has not run on real AWS yet.** [How to use it](infra/README.md).
+[`infra/`](infra/) has the Terraform for AWS: three Kafka and three Cassandra servers across three zones, the services on ECS Fargate, ElastiCache, and a load balancer. A test applies it to [Floci](https://github.com/floci-io/floci), an AWS emulator, sends messages through the load balancer and kills a Kafka and a Cassandra server on the way. [None were lost](docs/results.md#the-aws-setup-on-an-emulator). A version on plain servers, without ECS and ElastiCache, also ran on real AWS: [0 of 144,734 confirmed messages were lost](docs/results.md#on-real-aws) while servers were crashed and switched off. [How to use it](infra/README.md).
 
 ### v1, and moving from it
 
