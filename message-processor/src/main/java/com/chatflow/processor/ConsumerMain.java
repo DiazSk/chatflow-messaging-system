@@ -47,7 +47,7 @@ public class ConsumerMain {
         int dbPort = Integer.parseInt(getEnv("DB_PORT", "3306"));
         String dbName = getEnv("DB_NAME", "chatflow");
         String dbUser = getEnv("DB_USER", "chatflow");
-        String dbPass = getEnv("DB_PASS", "ChatFlow@2026");
+        String dbPass = getEnv("DB_PASS", "YOUR_MYSQL_PASSWORD");
         int dbPoolSize = Integer.parseInt(getEnv("DB_POOL_SIZE", "15"));
 
         int writeBufferCapacity = Integer.parseInt(getEnv("WRITE_BUFFER_CAPACITY", "1500000"));

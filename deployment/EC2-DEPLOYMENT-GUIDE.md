@@ -205,7 +205,7 @@ sudo systemctl start rabbitmq-server
 # Verify the admin user exists
 sudo rabbitmqctl list_users
 # If 'admin' is missing:
-# sudo rabbitmqctl add_user admin password123
+# sudo rabbitmqctl add_user admin YOUR_RABBITMQ_PASSWORD
 # sudo rabbitmqctl set_user_tags admin administrator
 # sudo rabbitmqctl set_permissions -p / admin ".*" ".*" ".*"
 
@@ -225,7 +225,7 @@ ssh -i $KEY ec2-user@${SERVER1_PUBLIC_IP}
 
 RABBITMQ_HOST=172.31.29.217 \
 RABBITMQ_USER=admin \
-RABBITMQ_PASS=password123 \
+RABBITMQ_PASS=YOUR_RABBITMQ_PASSWORD \
 CHANNEL_POOL_SIZE=50 \
 SERVER_ID=server-1 \
 nohup java -Xmx512m -jar ~/gateway-server-1.0-SNAPSHOT.jar > ~/server.log 2>&1 &
@@ -264,7 +264,7 @@ ssh -i $KEY ec2-user@${MYSQL_PUBLIC_IP}
 sudo systemctl start mysqld
 sudo systemctl status mysqld
 
-mysql -u chatflow -p'ChatFlow@2026' chatflow -e "SHOW TABLES;"
+mysql -u chatflow -p'YOUR_MYSQL_PASSWORD' chatflow -e "SHOW TABLES;"
 # Expected: messages, dead_letter_messages
 
 sudo grep bind-address /etc/my.cnf.d/chatflow-tuning.cnf
@@ -283,16 +283,16 @@ sudo systemctl enable mysqld
 TEMP_PASS=$(sudo grep 'temporary password' /var/log/mysqld.log | awk '{print $NF}')
 
 mysql --connect-expired-password -u root -p"$TEMP_PASS" <<'SQL'
-ALTER USER 'root'@'localhost' IDENTIFIED BY 'ChatFlow@2026';
-CREATE USER 'chatflow'@'localhost' IDENTIFIED BY 'ChatFlow@2026';
-CREATE USER 'chatflow'@'%' IDENTIFIED BY 'ChatFlow@2026';
+ALTER USER 'root'@'localhost' IDENTIFIED BY 'YOUR_MYSQL_PASSWORD';
+CREATE USER 'chatflow'@'localhost' IDENTIFIED BY 'YOUR_MYSQL_PASSWORD';
+CREATE USER 'chatflow'@'%' IDENTIFIED BY 'YOUR_MYSQL_PASSWORD';
 CREATE DATABASE chatflow;
 GRANT ALL PRIVILEGES ON chatflow.* TO 'chatflow'@'localhost';
 GRANT ALL PRIVILEGES ON chatflow.* TO 'chatflow'@'%';
 FLUSH PRIVILEGES;
 SQL
 
-mysql -u chatflow -p'ChatFlow@2026' chatflow <<'SCHEMA'
+mysql -u chatflow -p'YOUR_MYSQL_PASSWORD' chatflow <<'SCHEMA'
 CREATE TABLE IF NOT EXISTS messages (
     message_id  VARCHAR(36) NOT NULL,
     room_id     INT         NOT NULL,
@@ -444,7 +444,7 @@ sudo systemctl stop    mysqld 2>/dev/null
 sudo systemctl disable mysqld 2>/dev/null
 
 # Confirm the consumer can reach the dedicated MySQL
-mysql -u chatflow -p'ChatFlow@2026' -h 172.31.24.182 chatflow -e "SELECT 1;"
+mysql -u chatflow -p'YOUR_MYSQL_PASSWORD' -h 172.31.24.182 chatflow -e "SELECT 1;"
 
 # Pick the optimization profile for this run
 # B0  (baseline): leave EXTRA_JAVA_FLAGS empty
@@ -456,14 +456,14 @@ EXTRA_JAVA_FLAGS=""
 RABBITMQ_HOST=172.31.29.217 \
 RABBITMQ_PORT=5672 \
 RABBITMQ_USER=admin \
-RABBITMQ_PASS=password123 \
+RABBITMQ_PASS=YOUR_RABBITMQ_PASSWORD \
 CONSUMER_THREADS=4 \
 PREFETCH_COUNT=100 \
 DB_HOST=172.31.24.182 \
 DB_PORT=3306 \
 DB_NAME=chatflow \
 DB_USER=chatflow \
-DB_PASS="ChatFlow@2026" \
+DB_PASS="YOUR_MYSQL_PASSWORD" \
 DB_POOL_SIZE=15 \
 WRITE_BUFFER_CAPACITY=1500000 \
 WRITE_BATCH_SIZE=5000 \
@@ -556,7 +556,7 @@ echo "Monitor PID: $MONITOR_PID"
 
 ```bash
 ssh -i $KEY ec2-user@${MYSQL_PUBLIC_IP}
-mysql -u chatflow -p'ChatFlow@2026' chatflow -e "TRUNCATE TABLE messages; TRUNCATE TABLE dead_letter_messages;"
+mysql -u chatflow -p'YOUR_MYSQL_PASSWORD' chatflow -e "TRUNCATE TABLE messages; TRUNCATE TABLE dead_letter_messages;"
 exit
 ```
 
@@ -581,7 +581,7 @@ cat ~/db-monitor-test1-*.log
 ### Verify (chatflow-mysql)
 
 ```bash
-mysql -u chatflow -p'ChatFlow@2026' chatflow -N -e "SELECT COUNT(*) FROM messages;"
+mysql -u chatflow -p'YOUR_MYSQL_PASSWORD' chatflow -N -e "SELECT COUNT(*) FROM messages;"
 # Expected: 500000
 ```
 
@@ -614,7 +614,7 @@ MONITOR_PID=$!
 
 ```bash
 ssh -i $KEY ec2-user@${MYSQL_PUBLIC_IP}
-mysql -u chatflow -p'ChatFlow@2026' chatflow -e "TRUNCATE TABLE messages; TRUNCATE TABLE dead_letter_messages;"
+mysql -u chatflow -p'YOUR_MYSQL_PASSWORD' chatflow -e "TRUNCATE TABLE messages; TRUNCATE TABLE dead_letter_messages;"
 exit
 ```
 
@@ -667,7 +667,7 @@ echo "Monitor PID: $MONITOR_PID  (keep this terminal open)"
 
 ```bash
 ssh -i $KEY ec2-user@${MYSQL_PUBLIC_IP}
-mysql -u chatflow -p'ChatFlow@2026' chatflow -e "TRUNCATE TABLE messages; TRUNCATE TABLE dead_letter_messages;"
+mysql -u chatflow -p'YOUR_MYSQL_PASSWORD' chatflow -e "TRUNCATE TABLE messages; TRUNCATE TABLE dead_letter_messages;"
 exit
 ```
 
@@ -706,7 +706,7 @@ echo ""
 echo "=== Endurance complete ==="
 echo "Final DB count:"
 ssh -i $KEY ec2-user@${MYSQL_PUBLIC_IP} \
-  "mysql -u chatflow -p'ChatFlow@2026' chatflow -N -e 'SELECT COUNT(*) FROM messages;'"
+  "mysql -u chatflow -p'YOUR_MYSQL_PASSWORD' chatflow -N -e 'SELECT COUNT(*) FROM messages;'"
 ```
 
 ### Terminal A — stop the monitor after round 5
@@ -762,9 +762,9 @@ Use the Step 7 startup, setting `EXTRA_JAVA_FLAGS` to the profile value.
 
 ```bash
 ssh -i $KEY ec2-user@${MYSQL_PUBLIC_IP}
-mysql -u chatflow -p'ChatFlow@2026' chatflow -e "TRUNCATE TABLE messages; TRUNCATE TABLE dead_letter_messages;"
-mysql -u chatflow -p'ChatFlow@2026' chatflow -e "TRUNCATE TABLE user_message_summary;" 2>/dev/null || true
-mysql -u chatflow -p'ChatFlow@2026' chatflow -e "TRUNCATE TABLE room_message_summary;" 2>/dev/null || true
+mysql -u chatflow -p'YOUR_MYSQL_PASSWORD' chatflow -e "TRUNCATE TABLE messages; TRUNCATE TABLE dead_letter_messages;"
+mysql -u chatflow -p'YOUR_MYSQL_PASSWORD' chatflow -e "TRUNCATE TABLE user_message_summary;" 2>/dev/null || true
+mysql -u chatflow -p'YOUR_MYSQL_PASSWORD' chatflow -e "TRUNCATE TABLE room_message_summary;" 2>/dev/null || true
 ```
 
 ### C) Run S1 and S2 with concurrent write pressure (client EC2)
@@ -865,7 +865,7 @@ scp -i $KEY ec2-user@${CONSUMER_PUBLIC_IP}:~/db-monitor-test*.log  "$HANDOFF_DIR
 
 # MySQL snapshot
 ssh -i $KEY ec2-user@${MYSQL_PUBLIC_IP} "
-  mysql -u chatflow -p'ChatFlow@2026' chatflow -e 'SELECT COUNT(*) AS final_messages FROM messages;' > ~/final-db-count.txt
+  mysql -u chatflow -p'YOUR_MYSQL_PASSWORD' chatflow -e 'SELECT COUNT(*) AS final_messages FROM messages;' > ~/final-db-count.txt
 "
 scp -i $KEY ec2-user@${MYSQL_PUBLIC_IP}:~/final-db-count.txt "$HANDOFF_DIR/"
 
@@ -899,7 +899,7 @@ AWS Console → EC2 → select all 7 running instances → Instance state → St
 ### Consumer cannot connect to MySQL on chatflow-mysql
 
 ```bash
-mysql -u chatflow -p'ChatFlow@2026' -h 172.31.24.182 chatflow -e "SELECT 1;"
+mysql -u chatflow -p'YOUR_MYSQL_PASSWORD' -h 172.31.24.182 chatflow -e "SELECT 1;"
 
 # If this fails:
 # - SG must allow port 3306 from 172.31.0.0/16
@@ -959,14 +959,14 @@ grep 'writerPool\|readerPool' ~/message-processor.log
 # Must show: DatabaseManager initialized: writerPool=15, readerPool=3
 # If you only see 'pool=' the deployed JAR is stale — rebuild and redeploy.
 
-mysql -u chatflow -p'ChatFlow@2026' -h 172.31.24.182 chatflow -e 'SELECT 1;'
+mysql -u chatflow -p'YOUR_MYSQL_PASSWORD' -h 172.31.24.182 chatflow -e 'SELECT 1;'
 # If this fails, the reader pool also cannot connect — real connectivity issue.
 ```
 
 ### Reset DB between tests
 
 ```bash
-mysql -u chatflow -p'ChatFlow@2026' chatflow \
+mysql -u chatflow -p'YOUR_MYSQL_PASSWORD' chatflow \
   -e "TRUNCATE TABLE messages; TRUNCATE TABLE dead_letter_messages;"
 ```
 
