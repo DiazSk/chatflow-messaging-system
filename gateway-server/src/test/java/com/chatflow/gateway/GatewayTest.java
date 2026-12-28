@@ -96,6 +96,23 @@ class GatewayTest {
         }
     }
 
+    /** On Linux, the side that closes a connection first keeps its port busy for a minute, as a crash also does. */
+    @Test
+    void aGatewayCanStartAgainRightAwayOnTheSamePort() throws Exception {
+        int samePort = freePort();
+        for (int start = 1; start <= 2; start++) {
+            ChatServer gateway = new ChatServer(samePort, publisher, REDIS.getHost(), REDIS.getMappedPort(6379));
+            gateway.start();
+            try (Client ready = new Client(samePort, "room14"); Socket silent = new Socket("localhost", samePort)) {
+                assertEquals("resync", ready.nextLive().get("type").getAsString());
+                silent.getOutputStream().write(("GET /chat/room14 HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").getBytes());
+                assertEquals('H', silent.getInputStream().read()); // connected, and it never answers the goodbye
+                gateway.stop(1_000);
+            }
+        }
+    }
+
     /** A paused Redis goes silent without closing the connection, which is the hard case to notice. */
     @Test
     void messagesAreAcceptedWhileRedisIsAwayAndClientsAreToldToCatchUp() throws Exception {

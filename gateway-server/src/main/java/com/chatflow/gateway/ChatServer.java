@@ -44,6 +44,8 @@ public class ChatServer extends WebSocketServer {
 
     public ChatServer(int port, EventPublisher publisher, String redisHost, int redisPort) {
         super(new InetSocketAddress(port));
+        // After a crash, connections from the old process keep the port busy for up to a minute.
+        setReuseAddr(true);
         setTcpNoDelay(true); // otherwise small replies wait for the client to confirm the previous one
         this.publisher = publisher;
         this.live = new LiveMessages(redisHost, redisPort, this::deliver, () -> broadcast(RESYNC));
@@ -231,6 +233,9 @@ public class ChatServer extends WebSocketServer {
     @Override
     public void onError(WebSocket conn, Exception ex) {
         System.err.println("WebSocket error: " + ex.getMessage());
+        // No connection means the server itself failed, for example because its port is taken. The health
+        // check would keep answering, so clients would still be sent here: exit and be restarted instead.
+        if (conn == null) Runtime.getRuntime().halt(1);
     }
 
     @Override

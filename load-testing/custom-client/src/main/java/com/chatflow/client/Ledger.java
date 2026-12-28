@@ -57,6 +57,10 @@ public class Ledger {
     }
 
     public static void main(String[] args) throws Exception {
+        Thread.currentThread().setUncaughtExceptionHandler((thread, e) -> {
+            e.printStackTrace();
+            Runtime.getRuntime().halt(1); // the listeners' threads would keep a failed run waiting forever
+        });
         int rate = Integer.parseInt(args[1]);
         int seconds = Integer.parseInt(args[2]);
         Ledger ledger = new Ledger(args[0], rate * seconds);
