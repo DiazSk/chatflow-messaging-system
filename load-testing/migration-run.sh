@@ -49,6 +49,8 @@ clean
 say "starting v1, then v2's Kafka and Cassandra"
 v1 up -d --build --quiet-build --wait >/dev/null 2>&1 || fail "v1 did not start"
 v2 build -q migrate >/dev/null
+# Now, not later: a slow download would use up the time v1 keeps receiving messages.
+v2 pull -q debezium >/dev/null 2>&1 || fail "could not download Debezium"
 v2 up -d --no-build --wait kafka cassandra >/dev/null 2>&1
 
 say "filling v1 with $existing messages"
